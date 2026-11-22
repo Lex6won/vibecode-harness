@@ -1855,22 +1855,30 @@ async function designCommand(options) {
   print({ status: options.confirm ? "design_confirmed" : "design_artifacts_ready", artifacts, next: options.confirm ? "gg build --project <프로젝트 폴더>" : "screen-prototype.html을 확인한 뒤 gg design --confirm을 실행하세요." });
 }
 
-async function designFailures(project, lock) {
+/**
+ * 기획·설계 안내(0.4.0 — 차단 조건이 아니다).
+ *
+ * 예전에는 L2 이상에서 이 세 파일이 없으면 build·verify 가 exit 10 으로 막았다. 그런데 파일이 **있기만** 하면
+ * 통과했으므로 막는 것은 '시안을 확인했는가'가 아니라 '파일을 만들었는가'였다. 하네스는 판정하지 않는다 —
+ * 시안 확인은 사람과 AI 도구 사이의 지침으로 남기고, 여기서는 빠진 것을 알려만 준다(advisories).
+ */
+async function designAdvisories(project, lock) {
   if (lock.level === "L1") return [];
   const designDir = join(project, "evidence", "design");
-  const failures = [];
-  if (!(await pathExists(join(project, "evidence", "feature-brief.md")))) failures.push("L2 이상에서는 gg start로 업무 요약을 먼저 기록해야 합니다.");
-  if (!(await pathExists(join(designDir, "design-decision.json")))) failures.push("L2 이상에서는 DB·관리자·외부 연계 판단을 기록해야 합니다.");
-  if (!(await pathExists(join(designDir, "visual-review-receipt.json")))) failures.push("L2 이상에서는 HTML 화면 시안을 확인한 뒤 gg design --confirm을 실행해야 합니다.");
-  return failures;
+  const advisories = [];
+  if (!(await pathExists(join(project, "evidence", "feature-brief.md")))) advisories.push("안내: 업무 요약이 없습니다. gg start --brief \"<업무 설명>\" 으로 누가·무엇을·왜를 먼저 적어 두세요.");
+  if (!(await pathExists(join(designDir, "design-decision.json")))) advisories.push("안내: DB·관리자·외부 연계 판단 기록이 없습니다. gg design 으로 업무 질문에 답해 두세요.");
+  if (!(await pathExists(join(designDir, "visual-review-receipt.json")))) advisories.push("안내: 화면이 있는 업무 도구는 핵심 화면 시안을 사용자에게 확인받으세요. HTML 화면 시안을 확인한 뒤 gg design --confirm 으로 기록합니다.");
+  return advisories;
 }
 
 async function buildCommand(options) {
   const project = projectPath(options);
   const lock = (await getLock(project)).value;
-  const failures = [...await policyCheck(project, lock), ...await runtimeCheck(lock), ...await designFailures(project, lock)];
-  const receipt = await writeReceipt(project, "build-check", { kind: "build_check", status: failures.length ? "failed" : "passed", failures });
-  print({ status: failures.length ? "blocked" : "ready", failures, receipt });
+  const failures = [...await policyCheck(project, lock), ...await runtimeCheck(lock)];
+  const advisories = await designAdvisories(project, lock);
+  const receipt = await writeReceipt(project, "build-check", { kind: "build_check", status: failures.length ? "failed" : "passed", failures, advisories });
+  print({ status: failures.length ? "blocked" : "ready", failures, advisories, receipt });
   if (failures.length) process.exitCode = EXIT.POLICY_OR_RUNTIME;
 }
 
@@ -1879,10 +1887,11 @@ async function verifyCommand(options) {
   const lock = (await getLock(project)).value;
   const policyFailures = await policyCheck(project, lock);
   const runtimeFailures = await runtimeCheck(lock);
-  const design = await designFailures(project, lock);
-  if (policyFailures.length || runtimeFailures.length || design.length) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, design_failures: design });
-    print({ status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, design_failures: design, receipt });
+  // 기획·설계는 안내다(0.4.0) — 차단 조건에 넣지 않고 모든 결과에 싣는다.
+  const advisories = await designAdvisories(project, lock);
+  if (policyFailures.length || runtimeFailures.length) {
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, advisories });
+    print({ status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, advisories, receipt });
     process.exitCode = EXIT.POLICY_OR_RUNTIME;
     return;
   }
@@ -1890,14 +1899,14 @@ async function verifyCommand(options) {
     ? await runStandardTests(project, lock, options)
     : await runProjectTests(project, lock, options);
   if (test.status === "failed" || test.status === "blocked" || test.status === "confirmation_required") {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", test });
-    print({ status: "blocked", test, receipt });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", test, advisories });
+    print({ status: "blocked", test, advisories, receipt });
     process.exitCode = EXIT.TEST;
     return;
   }
   if (lock.level !== "L1" && test.status === "not_configured") {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_not_configured", test });
-    print({ status: "blocked", test, receipt });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_not_configured", test, advisories });
+    print({ status: "blocked", test, advisories, receipt });
     process.exitCode = EXIT.TEST;
     return;
   }
@@ -1911,15 +1920,16 @@ async function verifyCommand(options) {
       status: "ready_for_portal_scan",
       test,
       checker,
-      final_release_decision: "portal_scan_required"
+      final_release_decision: "portal_scan_required",
+      advisories
     });
-    print({ status: "ready_for_portal_scan", test, checker, receipt, next: "Complete the final server-side security scan in the portal before release." });
+    print({ status: "ready_for_portal_scan", test, checker, advisories, receipt, next: "Complete the final server-side security scan in the portal before release." });
     return;
   }
   const checker = options["skip-checker"] ? { status: "incomplete", reason: "체커를 생략했습니다. 보안 검증을 통과한 것으로 처리하지 않습니다." } : await runChecker(project, lock);
   const status = checker.status === "blocked" ? "blocked" : checker.status === "incomplete" ? "incomplete" : "review_required";
-  const receipt = await writeReceipt(project, "verify", { kind: "verify", status, test, checker, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible" });
-  print({ status, test, checker, receipt, next: status === "review_required" ? "커밋은 가능하지만, 배포·이관은 사람 검토와 gg release 확인이 필요합니다." : "오류를 해결한 뒤 다시 gg verify를 실행하세요." });
+  const receipt = await writeReceipt(project, "verify", { kind: "verify", status, test, checker, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible", advisories });
+  print({ status, test, checker, advisories, receipt, next: status === "review_required" ? "커밋은 가능하지만, 배포·이관은 사람 검토와 gg release 확인이 필요합니다." : "오류를 해결한 뒤 다시 gg verify를 실행하세요." });
   if (checker.status === "blocked") process.exitCode = EXIT.CHECKER_BLOCK;
   if (checker.status === "incomplete") process.exitCode = EXIT.CHECKER_INCOMPLETE;
 }

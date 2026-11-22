@@ -38,8 +38,10 @@ design_discovery:
         elevated: "L2 이상, 보안·권한·데이터 설계를 필수화"
         high: "L3 후보, 사람 검토와 공식 운영 이관 절차로 전환"
 
-  visual_review_gate:
-    rule: "핵심 화면의 시안 또는 실행 가능한 HTML 프로토타입을 사용자가 확인하기 전에는 DB, 관리자, 외부 연계가 포함된 구현을 시작하지 않는다. UI가 없는 자동화는 no_visual_interface 예외와 입출력 예시·CLI 시나리오를 기록해야 한다."
+  visual_review_guidance:
+    enforcement: advisory
+    rule: "안내: 핵심 화면의 시안 또는 실행 가능한 HTML 프로토타입을 사용자에게 먼저 확인받고, DB·관리자·외부 연계가 포함된 구현은 그 뒤에 시작한다. UI가 없는 자동화는 no_visual_interface 와 입출력 예시·CLI 시나리오를 기록한다."
+    harness_behavior: "gg verify·gg build 는 이 기록이 없어도 막지 않는다. 빠진 기록은 출력의 advisories 로 알린다(0.4.0). 지침은 AGENTS.md·CLAUDE.md 에 남는다."
     minimum_screens:
       - entry_or_home
       - primary_task

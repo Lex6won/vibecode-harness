@@ -489,15 +489,38 @@ test("start does not save a brief that resembles personal or secret data", async
   });
 });
 
-test("L2 build requires a confirmed visual design", async () => {
+// 0.4.0 — 기획·설계는 안내다. 예전 단정(설계 증적 없으면 build exit 10)을 같은 뜻의 안내 단정으로 바꿨다:
+// 빠진 설계 증적은 advisories 로 반드시 보이고, 기록하면 사라진다. 막지는 않는다.
+test("L2 build reports a missing visual design as an advisory, not a block", async () => {
   await withProject(() => makeProject({ level: "L2" }), async (project) => {
     const before = await runGg(project, ["build"]);
-    assert.equal(before.code, 10, before.stdout + before.stderr);
-    assert.match(before.stdout, /HTML 화면 시안을 확인/);
+    assert.equal(before.code, 0, before.stdout + before.stderr);
+    const beforeOut = JSON.parse(before.stdout);
+    assert.equal(beforeOut.status, "ready");
+    assert.ok(beforeOut.advisories.some((line) => /HTML 화면 시안을 확인/.test(line)), JSON.stringify(beforeOut.advisories));
+    assert.deepEqual(beforeOut.failures, []);
     assert.equal((await runGg(project, ["start", "--brief", "개인정보 없이 상태를 확인하는 내부 도구"])).code, 0);
     assert.equal((await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"])).code, 0);
     const after = await runGg(project, ["build"]);
     assert.equal(after.code, 0, after.stdout + after.stderr);
+    assert.deepEqual(JSON.parse(after.stdout).advisories, []);
+  });
+});
+
+test("L2 verify does not block on missing planning evidence — it lists advisories", async () => {
+  await withProject(() => makeProject({ level: "L2" }), async (project) => {
+    const result = await runGg(project, ["verify", "--run-tests"]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.status, "ready_for_portal_scan");
+    assert.equal(out.design_failures, undefined, "설계 증적은 더 이상 차단 사유 목록이 아니다");
+    assert.equal(out.advisories.length, 3);
+    assert.ok(out.advisories.some((line) => /핵심 화면 시안을 사용자에게 확인받으세요/.test(line)));
+    // 정책 위반은 여전히 막고, 그때도 안내는 함께 실린다.
+    await writeFile(join(project, "unsafe.go"), "package main\n");
+    const blocked = await runGg(project, ["verify", "--run-tests"]);
+    assert.equal(blocked.code, 10, blocked.stdout + blocked.stderr);
+    assert.equal(JSON.parse(blocked.stdout).advisories.length, 3);
   });
 });
 

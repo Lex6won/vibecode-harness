@@ -44,9 +44,12 @@ operating_model:
   rule: "L1에서는 한 오케스트레이터가 역할을 순서대로 수행하고, L2 이상에서만 verifier와 release를 분리한다."
 
 control_levels:
+  # 기획·설계(화면 시안 확인 등)는 안내다(0.4.0). 어느 수준에서도 검증의 차단 조건이 아니며,
+  # gg verify·gg build 는 빠진 기획·설계 기록을 advisories 로 알리기만 한다.
+  advisory_everywhere: [screen_review, feature_brief, data_and_admin_decision]
   guided:
     purpose: "L0/L1 아이디어·시제품의 안내 중심 운영"
-    required: [project_instructions, screen_review, quick_check_when_risky]
+    required: [project_instructions, quick_check_when_risky]
   enforced:
     purpose: "L2 내부도구의 로컬·Git 검증 운영"
     required: [harness_lock, gg_verify, git_hooks, package_gate, scenario_test, standard_scan]
@@ -57,9 +60,11 @@ control_levels:
 evidence:
   required_for_completion:
     - runnable_service_or_openable_prototype
-    - approved_screen_design
     - scenario_test_result
     - checker_result
     - harness_verify_result
+  advisory_for_completion:
+    # 안내 — 없어도 완료를 막지 않는다. gg verify 출력의 advisories 에 실린다.
+    - approved_screen_design
   storage_rule: "프로젝트 증적은 소스와 분리된 evidence/ 또는 _workspace/에 저장한다. 실제 개인정보·비밀값·원본 소스·보고서 본문은 기록하지 않는다."
   redaction_rule: "gg verify는 증적 파일의 일반적인 비밀값·개인정보 패턴을 검사하고, 발견 시 증적을 저장·릴리스하지 않는다."
