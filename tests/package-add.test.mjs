@@ -476,3 +476,43 @@ test("baseline: 영수증 없는 기존 프로젝트의 잠금 상태를 전수 
     await ctx.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 0.4.0 R5 — 돕는 것: 대안(순서대로)·배포형 안내. 하네스는 고르지 않는다.
+// ---------------------------------------------------------------------------
+
+test("차단 대안은 순서대로: ① 체커 권고 버전 ② 기관 대체 목록 ③ 패키지 없이 직접 구현 · 배포형(일렉트론) 프로젝트면 안내", async () => {
+  const ctx = await makeProject({ env: {
+    GG_TEST_NPM_LOCK: lockWith([{ name: "left-pad", version: "1.3.0", direct: true }]),
+    GG_TEST_GATE: JSON.stringify({ verdict: "blocked", blocked_dependency: true, reason: "배포 불가 — KEV(left-pad 1.3.0)", block_reasons: [{ package: "left-pad", version: "1.3.0", criteria: ["kev"], recommended_version: "1.3.1" }] })
+  } });
+  try {
+    // 기관이 대체 목록을 둔 프로파일 — 사본과 lock 지문을 함께 바꾼다(기관 배포본이 그렇다고 가정).
+    const policyPath = join(ctx.project, ".vibecode-harness", "policy", "package-policy.json");
+    const policy = JSON.parse(await readFile(policyPath, "utf8"));
+    policy.alternatives.npm["left-pad"] = { packages: ["string-pad-safe"], builtin: "String.prototype.padStart 로 됩니다.", note: "표준 기능으로 대체 가능" };
+    await writeFile(policyPath, JSON.stringify(policy, null, 2));
+    const lockPath = join(ctx.project, ".vibecode-harness", "harness.lock.json");
+    const lock = JSON.parse(await readFile(lockPath, "utf8"));
+    lock.package_policy_sha256 = sha(await readFile(policyPath));
+    await writeFile(lockPath, JSON.stringify(lock, null, 2));
+    const manifest = JSON.parse(await readFile(join(ctx.project, "package.json"), "utf8"));
+    manifest.devDependencies = { electron: "33.0.0" };
+    await writeFile(join(ctx.project, "package.json"), JSON.stringify(manifest, null, 2));
+    for (const action of ["add", "check"]) {
+      const run = await runGg(ctx.project, ["package", action, "--ecosystem", "npm", "--name", "left-pad", "--version", "1.3.0"], ctx.env);
+      assert.equal(run.code, 20, run.stdout + run.stderr);
+      const out = printed(run);
+      assert.deepEqual(out.alternatives.map((item) => item.kind), ["safe_version", "institution_alternative", "builtin"], action);
+      assert.equal(out.alternatives[0].to_version, "1.3.1");
+      assert.equal(out.alternatives[1].alternative, "string-pad-safe");
+      assert.match(out.alternatives[2].note, /padStart/);
+      assert.ok(out.advisories.some((line) => /배포형 프로그램\(electron\)/.test(line) && /직접 구현/.test(line)), JSON.stringify(out.advisories));
+    }
+    // verify 도 배포형 안내를 싣는다(막지 않는다).
+    const verify = await runGg(ctx.project, ["verify", "--no-tests"], ctx.env);
+    assert.ok(printed(verify).advisories.some((line) => /배포형 프로그램\(electron\)/.test(line)));
+  } finally {
+    await ctx.cleanup();
+  }
+});

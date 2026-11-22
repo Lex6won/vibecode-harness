@@ -1071,15 +1071,18 @@ async function packageCheckCommand(options, project) {
     const scan = await scanPackageFolder(project, pre.lock, pre, folder);
     const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected: [requested] });
     const next = packageNextStep(decision, "check");
+    const checkContext = { subject: { requested }, ecosystem: requested.ecosystem, extraDeclared: [requested.name] };
+    const alternatives = decision.status === "blocked" ? await packageAlternatives(project, checkContext, decision) : [];
+    const advisories = await packageAdvisories(project, checkContext, decision);
     const receipt = await writeReceipt(project, "package-check", {
-      kind: "package_check", status: decision.status, reason: decision.reason, ...subject,
+      kind: "package_check", status: decision.status, reason: decision.reason, ...subject, alternatives,
       checker: scan.checker, report_sha256: scan.reportSha256,
       gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria,
       packages: decision.packages, missing: decision.missing, checker_exit_conflict: decision.exit_conflict,
       ...(decision.status === "incomplete" && scan.stderr ? { stderr: scan.stderr } : {})
     });
     const maliciousPossible = (decision.gate?.malicious_possible || []).flatMap((row) => Array.isArray(row?.advisories) ? row.advisories : []).filter(Boolean);
-    print({ status: decision.status, reason: decision.reason, ...subject, gate_verdict: decision.gate?.verdict ?? null, conditional_criteria: decision.conditional_criteria, block_reasons: decision.block_reasons, malicious_possible: maliciousPossible, receipt, next });
+    print({ status: decision.status, reason: decision.reason, ...subject, gate_verdict: decision.gate?.verdict ?? null, conditional_criteria: decision.conditional_criteria, block_reasons: decision.block_reasons, malicious_possible: maliciousPossible, alternatives, advisories, receipt, next });
     process.exitCode = PACKAGE_EXIT_BY_STATUS.check[decision.status];
   } finally {
     await rm(folder, { recursive: true, force: true }).catch(() => {});
@@ -2456,6 +2459,8 @@ async function verifyCommand(options) {
   // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다. ② 패키지 차단은 gg package add 가 막고 ④가 확인한다.
   const policyFailures = await policyCheck(project, lock);
   const advisories = [...(versions.notice ? [versions.notice] : []), ...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
+  const distributable = await distributableKind(project);
+  if (distributable) advisories.push(`안내: 배포형 프로그램(${distributable})을 만드는 프로젝트입니다. 배포 파일에 패키지가 통째로 들어가므로 패키지 하나하나가 배포물의 위험이 됩니다. 가능하면 패키지 없이 직접 구현하고 꼭 필요한 것만 넣으세요. 판단은 사용자가 합니다.`);
   if (policyFailures.length) {
     const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", harness_versions: versions, policy_failures: policyFailures, advisories });
     out({ status: "blocked", policy_failures: policyFailures, advisories, receipt });

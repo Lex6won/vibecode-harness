@@ -246,7 +246,9 @@ test("확장된 설치 명령을 잡는다", () => {
     // M9 — 리뷰어 실측 누락
     "pnpm -w add zod", "corepack npm install x", "python3.11 -m pip install x", "pip3.11 install x",
     "FOO=1 npm i x", "env FOO=1 npm i x", "npm update", "yarn upgrade", "mamba install numpy", "micromamba install numpy",
-    "npx x; echo --no-install", "sudo npm i -g x"
+    "npx x; echo --no-install", "sudo npm i -g x",
+    // 0.4.0 escape-matrix 실측 — 따옴표 없이 래퍼 뒤에 이어 쓴 설치
+    "cmd /c npm install left-pad", "cmd.exe /c pip install requests", "powershell -Command npm install x", "echo x | xargs npm install"
   ]) {
     assert.equal(isDirectPackageInstall(command), true, `놓쳤습니다: ${command}`);
   }
@@ -257,7 +259,8 @@ test("설치가 아닌 것은 여전히 설치로 읽지 않는다", () => {
     "npm test", "npm run build", "npm ls", "npm view zod", "npx --no-install eslint .", "pnpm test", "yarn test", "yarn run build",
     "pip list", "pip show requests", "uv run pytest", "uv lock", "poetry run pytest", "poetry show", "conda list",
     "python -m pytest -q", "py -m pytest", 'git commit -m "npm i 안내"', "echo 'bun add' > README.md",
-    "FOO=1 npm test", "env FOO=1 node app.js", "pnpm -C dir test", "npx --no-install vite build"
+    "FOO=1 npm test", "env FOO=1 node app.js", "pnpm -C dir test", "npx --no-install vite build",
+    "cmd /c npm test", "powershell -Command npm run build", "bash scripts/setup.sh install"
   ]) {
     assert.equal(isDirectPackageInstall(command), false, `설치로 잘못 읽었습니다: ${command}`);
   }
@@ -330,4 +333,22 @@ test("훅: 영수증(evidence/*-package-add|baseline|check|verify.json) 직접 �
     const result = await invoke(payload);
     assert.equal(result.code, 0, `${JSON.stringify(payload)} ${result.stderr}`);
   }
+});
+
+test("0.4.0 1겹 보강: --no-verify 커밋과 npm 스크립트 안의 설치를 잡되, 평범한 명령은 통과", async () => {
+  const { hookBypassFailure, npmScriptInstallFailure } = await import("../lib/policy-engine.mjs");
+  for (const command of ['git commit --no-verify -m "x"', "git commit -n -m x", 'git commit -anm "x"', "git -C repo commit --no-verify", 'sh -c "git commit -n -m x"']) {
+    assert.ok(hookBypassFailure(command), `막혀야 한다: ${command}`);
+  }
+  for (const command of ['git commit -m "fix -n option"', "git commit --amend --no-edit", "git log -n 5", "git commit -m x", 'git push origin main', 'echo "git commit --no-verify"']) {
+    assert.equal(hookBypassFailure(command), null, `통과해야 한다: ${command}`);
+  }
+  const scripts = { setup: "npm install left-pad", build: "node build.mjs", all: "npm run setup && npm run build", pretest: "pip install pytest", test: "node --test", lint: "eslint ." };
+  for (const command of ["npm run setup", "npm run-script setup", "pnpm run setup", "yarn setup", "yarn run setup", "npm run all", "npm test", "npm t", 'bash -c "npm run setup"']) {
+    assert.match(npmScriptInstallFailure(command, scripts) || "", /gg package add/, `막혀야 한다: ${command}`);
+  }
+  for (const command of ["npm run build", "npm run lint", "yarn lint", "node app.js", "npm run unknown"]) {
+    assert.equal(npmScriptInstallFailure(command, scripts), null, `통과해야 한다: ${command}`);
+  }
+  assert.equal(npmScriptInstallFailure("npm run setup", null), null, "package.json 을 못 읽으면 이 검사는 하지 않는다(2겹이 받는다)");
 });

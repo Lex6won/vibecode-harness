@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { humanOnlyFlagFailure, isDirectPackageInstall, languageFailureForPath, protectedPathCommandFailure, protectedPathFailure, resolvePolicyProfile, runtimeFailureForCommand } from "../lib/policy-engine.mjs";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { hookBypassFailure, humanOnlyFlagFailure, isDirectPackageInstall, languageFailureForPath, npmScriptInstallFailure, protectedPathCommandFailure, protectedPathFailure, resolvePolicyProfile, runtimeFailureForCommand } from "../lib/policy-engine.mjs";
 
 function block(message) {
   process.stderr.write(`바이브코드 하네스 차단: ${message}\n`);
@@ -8,6 +10,11 @@ function block(message) {
 
 // 직접 설치를 막을 때의 안내 — 허용 경로는 gg 명령 하나다(체커 판정을 통과한 잠금 그대로, 설치 스크립트 끔).
 const DIRECT_INSTALL_MESSAGE = "새 패키지는 직접 설치하지 않습니다. 먼저 gg package check로 체커 판정을 확인하고, 통과하면 gg package add --ecosystem <npm|pypi> --name <이름> --version <정확한 버전> 으로 설치합니다(검사한 잠금 그대로·설치 스크립트 끔). 막히면 대안을 사용자에게 보여 주고 고르게 하세요.";
+
+/** 세션 작업 폴더의 package.json scripts — `npm run x` 안에 숨긴 설치를 보기 위해서다. 못 읽으면 null(2겹이 받는다). */
+function sessionScripts(cwd) {
+  try { return JSON.parse(readFileSync(join(resolve(cwd || process.cwd()), "package.json"), "utf8")).scripts || null; } catch { return null; }
+}
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -32,14 +39,21 @@ try {
     const protectedCommandFailure = protectedPathCommandFailure(original);
     // 0.4.0 — gg package add|baseline 의 사람 전용 플래그(--approve-review·--allow-scripts)는 AI 도구가 쓰지 않는다.
     const humanOnlyFailure = humanOnlyFlagFailure(original);
+    // 0.4.0 — 커밋 훅을 건너뛰는 커밋, npm 스크립트 안에 숨긴 설치(04a 0-3 알려진 우회).
+    const bypassFailure = hookBypassFailure(original);
+    const scriptInstallFailure = original ? npmScriptInstallFailure(original, sessionScripts(event.cwd)) : null;
     if (protectedCommandFailure) {
       block(protectedCommandFailure);
     } else if (humanOnlyFailure) {
       block(humanOnlyFailure);
+    } else if (bypassFailure) {
+      block(bypassFailure);
     } else if (runtimeFailure) {
       block(runtimeFailure);
     } else if (isDirectPackageInstall(command)) {
       block(DIRECT_INSTALL_MESSAGE);
+    } else if (scriptInstallFailure) {
+      block(scriptInstallFailure);
     }
   }
 } catch {
