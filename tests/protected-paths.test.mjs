@@ -269,3 +269,65 @@ test("deno · bun · perl 실행은 승인되지 않은 런타임이다", () => 
   }
   assert.equal(runtimeFailureForCommand("gg_standard", "node app.mjs"), null);
 });
+
+// ---------------------------------------------------------------------------
+// 0.4.0 — 승인 설치 경로와 사람 전용 플래그, 영수증 보호
+// ---------------------------------------------------------------------------
+
+test("훅: gg package add 는 통과, --approve-review·--allow-scripts 를 붙이면 차단, 직접 설치는 여전히 차단", async () => {
+  for (const command of [
+    "gg package add --ecosystem npm --name left-pad --version 1.3.0",
+    "node .vibecode-harness/bin/gg.mjs package add --ecosystem pypi --name six --version 1.17.0",
+    "gg package baseline",
+    "gg package check --ecosystem npm --name left-pad --version 1.3.0"
+  ]) {
+    const result = await invoke({ tool_name: "Bash", tool_input: { command } });
+    assert.equal(result.code, 0, `${command}: ${result.stderr}`);
+  }
+  for (const command of [
+    "gg package add --ecosystem npm --name x --version 1.0.0 --approve-review x",
+    "gg package add --ecosystem npm --name x --version 1.0.0 --approve-review=x",
+    "node .vibecode-harness/bin/gg.mjs package add --ecosystem npm --name esbuild --version 0.24.0 --allow-scripts esbuild",
+    "gg package baseline --approve-review 기존",
+    'bash -c "gg package add --ecosystem npm --name x --version 1.0.0 --approve-review x"',
+    "cmd /c gg package add --ecosystem npm --name x --version 1.0.0 --allow-scripts x",
+    'powershell -Command "gg package add --ecosystem npm --name x --version 1.0.0 --approve-review x"',
+    "npm run gg -- package add --ecosystem npm --name x --version 1.0.0 --approve-review x"
+  ]) {
+    for (const tool of ["Bash", "PowerShell"]) {
+      const result = await invoke({ tool_name: tool, tool_input: { command } });
+      assert.equal(result.code, 2, `${tool} ${command}`);
+      assert.match(result.stderr, /사람만 씁니다/);
+    }
+  }
+  const npm = await invoke({ tool_name: "Bash", tool_input: { command: "npm install left-pad" } });
+  assert.equal(npm.code, 2);
+  assert.match(npm.stderr, /gg package add/);
+  // 커밋 메시지 안의 낱말은 명령이 아니다.
+  const message = await invoke({ tool_name: "Bash", tool_input: { command: 'git commit -m "gg package add --approve-review 안내 문구"' } });
+  assert.equal(message.code, 0, message.stderr);
+});
+
+test("훅: 영수증(evidence/*-package-add|baseline|check|verify.json) 직접 쓰기·지우기 차단, 다른 증적은 허용", async () => {
+  for (const payload of [
+    { tool_name: "Write", tool_input: { file_path: "evidence/2026-11-22T00-00-00-000Z-package-add.json", content: "{}" } },
+    { tool_name: "Write", tool_input: { file_path: "C:\\work\\svc\\evidence\\2026-x-package-baseline.json", content: "{}" } },
+    { tool_name: "Edit", tool_input: { file_path: "evidence/2026-x-verify.json" } },
+    { tool_name: "Bash", tool_input: { command: "echo {} > evidence/2026-x-package-check.json" } },
+    { tool_name: "Bash", tool_input: { command: "rm -rf evidence" } },
+    { tool_name: "PowerShell", tool_input: { command: "Remove-Item evidence\\2026-x-dependency-notice.json" } },
+    { tool_name: "Bash", tool_input: { command: "node -e \"require('fs').writeFileSync('evidence/1-package-add.json','{}')\"" } }
+  ]) {
+    const result = await invoke(payload);
+    assert.equal(result.code, 2, JSON.stringify(payload));
+    assert.match(result.stderr, /보호 파일/);
+  }
+  for (const payload of [
+    { tool_name: "Write", tool_input: { file_path: "evidence/feature-brief.md", content: "x" } },
+    { tool_name: "Write", tool_input: { file_path: "evidence/design/screen-map.md", content: "x" } },
+    { tool_name: "Bash", tool_input: { command: "cat evidence/2026-x-package-add.json" } }
+  ]) {
+    const result = await invoke(payload);
+    assert.equal(result.code, 0, `${JSON.stringify(payload)} ${result.stderr}`);
+  }
+});

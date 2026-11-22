@@ -7,10 +7,22 @@ harness:
   trust_policy: "shared/policies/trust-and-integrity.yaml"
 
 tool_support:
-  primary: codex
-  compatible:
+  # 0.4.0 — 주 도구는 Claude Code 와 Codex 둘 다다. 한쪽에만 있는 강제 수단에 기대지 않는다.
+  primary:
     - claude-code
+    - codex
+  baseline_enforcement: "두 도구에 똑같이 걸리는 커밋 훅(gg verify --hook)과 CI 가 기준선이다. Claude Code 의 실행 전 훅(PreToolUse)은 그 위에 얹는 더 이른 차단이다."
   rule: "도구별 어댑터는 공통 정책을 축약·번역할 수 있으나 정책을 변경할 수 없다."
+
+harness_role:
+  summary: "막고, 넘기고, 남긴다. 판정하지 않는다(판정은 체커). 그 밖은 알려 주고 사용자가 고르게 돕는다."
+  must_block:
+    - "① 승인 언어·런타임(Python·JavaScript·TypeScript) 밖의 소스·런타임"
+    - "② 체커 게이트가 차단한 패키지 — 설치 경로는 gg package add 하나"
+    - "③ 하네스 자체(훅·정책·lock·영수증)를 고치거나 끄는 일"
+    - "④ 커밋 전 검증 실행과 의존성-영수증 대조"
+  layers: [pre_tool_hook, commit_hook, ci_and_portal]
+  support_only: "패키지 대안 제시(alternatives[]) · 딸려 오는 것 알림 · 배포형(EXE) 안내 · 기획·설계·화면 시안 안내(advisories[]). 사용자 대신 고르지 않는다."
 
 implementation_policy:
   allowed_languages:
@@ -25,7 +37,7 @@ implementation_policy:
     - csharp
     - rust
   runtime_rule: "프로젝트의 허용 런타임 버전은 institution-profile.yaml과 harness.lock에 고정한다."
-  package_rule: "새 PyPI·npm 패키지와 버전 변경은 체커 패키지 게이트를 먼저 통과한다."
+  package_rule: "새 PyPI·npm 패키지와 버전 변경은 gg package add 로만 한다 — 임시 폴더에서 풀고, 잠금 전체를 체커 게이트로 검사하고, 통과한 잠금 그대로 설치 스크립트를 끈 채 설치하고, 영수증을 남긴다. 직접 설치는 막는다."
 
 operating_model:
   visible_commands:
@@ -33,6 +45,9 @@ operating_model:
     - gg start
     - gg design
     - gg build
+    - gg package check
+    - gg package add
+    - gg package baseline
     - gg verify
     - gg release
   internal_roles:

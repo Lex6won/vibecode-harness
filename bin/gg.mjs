@@ -32,6 +32,9 @@ import {
   upsertRequirement
 } from "../lib/dependency-state.mjs";
 
+/** 이 실행기의 판. package.json 의 version 과 같아야 한다(시험이 대조). lock 의 harness_version 과 다르면 알린다. */
+const HARNESS_VERSION = "0.4.0";
+
 const EXIT = Object.freeze({
   OK: 0,
   POLICY_OR_RUNTIME: 10,
@@ -472,6 +475,17 @@ function undeterminedReason(report) {
   return String(report?.gate?.reason || "체커가 검사 범위를 판정하지 못했습니다.");
 }
 
+/** 깔린 판 알림(04a 6절) — 실행 중인 하네스 · lock 의 harness_version · (번들이면) 승인 번들 판. */
+async function harnessVersions(lock) {
+  let bundle = null;
+  try { bundle = (await readJson(join(HARNESS_ROOT, "bundle.manifest.json")))?.version ?? null; } catch { bundle = null; }
+  const lockVersion = typeof lock?.harness_version === "string" ? lock.harness_version : null;
+  const notice = lock && lockVersion !== HARNESS_VERSION
+    ? `안내: 이 프로젝트의 lock 은 하네스 ${lockVersion || "(판 기록 없음)"} 으로 깔렸고 실행 중인 하네스는 ${HARNESS_VERSION} 입니다. gg update --project <폴더> 로 다시 적용하세요.`
+    : null;
+  return { installed: HARNESS_VERSION, lock_harness_version: lockVersion, approved_bundle_version: bundle, notice };
+}
+
 async function getLock(project) {
   const lockPath = join(project, ".vibecode-harness", "harness.lock.json");
   if (!(await pathExists(lockPath))) throw new Error("하네스가 초기화되지 않았습니다. 먼저 gg init을 실행하세요.");
@@ -589,7 +603,7 @@ async function policyCheck(project, lock) {
   const digestCheck = async (field, path, missingMessage, changedMessage) => {
     if (!(await pathExists(path))) { failures.push(missingMessage); return; }
     if (typeof lock[field] !== "string" || !lock[field]) { failures.push(`${LOCK_OUTDATED} (${field})`); return; }
-    if ((await sha256(path)) !== lock[field]) failures.push(changedMessage);
+    if ((await sha256(path)) !== lock[field]) failures.push(`${changedMessage} 원인: 이 사본이 lock 을 만든 하네스와 다릅니다(lock 의 harness_version: ${lock.harness_version || "없음"}, 실행 중인 하네스: ${HARNESS_VERSION}). gg update --project <폴더> 로 다시 적용하세요.`);
   };
   await digestCheck("policy_sha256", policySnapshot, "필수 정책 사본이 없습니다: harness-core.yaml", "하네스 정책 파일이 초기화 이후 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
   await digestCheck("institution_profile_sha256", profileSnapshot, "필수 정책 사본이 없습니다: institution-profile.yaml", "기관 프로파일이 초기화 이후 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
@@ -672,7 +686,8 @@ async function policyCheck(project, lock) {
   try {
     const policy = await packagePolicy(project);
     for (const ecosystem of ["npm", "pypi"]) {
-      if (!Array.isArray(policy.denied?.[ecosystem]) || !Array.isArray(policy.restricted?.[ecosystem])) {
+      // 0.4.0 — restricted 는 쓰지 않는다(체커 밖의 두 번째 판정이 된다). 있으면 배열이어야 하고, 없어도 된다.
+      if (!Array.isArray(policy.denied?.[ecosystem]) || (policy.restricted?.[ecosystem] !== undefined && !Array.isArray(policy.restricted[ecosystem]))) {
         failures.push(`패키지 정책 형식이 올바르지 않습니다: ${ecosystem} 목록을 확인하세요.`);
       }
     }
@@ -1762,7 +1777,7 @@ async function initCommand(options) {
   await installHarnessFiles(project);
   const lock = {
     schema_version: 3,
-    harness_version: "0.3.0",
+    harness_version: HARNESS_VERSION,
     project_id: randomUUID(),
     created_at: new Date().toISOString(),
     level,
@@ -2066,6 +2081,8 @@ async function updateCommand(options) {
     checker_machine_verdict: "gate_v1",
     checker_status_by_verdict: { ...CHECKER_STATUS_BY_VERDICT },
     min_checker_version: MIN_CHECKER_VERSION,
+    // 0.4.0 — 다시 깐 판을 lock 에 남긴다(예전에는 처음 깐 판이 그대로 남아 깔린 판을 알 수 없었다).
+    harness_version: HARNESS_VERSION,
     updated_at: new Date().toISOString()
   };
   await writeJson(lockRecord.path, updated);
@@ -2268,7 +2285,9 @@ async function doctorCommand(options) {
     const config = await run("git", ["config", "--get", "core.hooksPath"], { cwd: project });
     gitHook = config.code === 0 && config.stdout.trim() === ".githooks" && await pathExists(join(project, ".githooks", "pre-commit")) ? "applied" : "not_applied";
   }
+  const versions = await harnessVersions(lock?.value ?? null);
   const result = {
+    harness_versions: versions,
     status: lock ? "ready_for_verify" : "not_initialized",
     project,
     node: nodeVersion,
@@ -2286,7 +2305,7 @@ async function doctorCommand(options) {
   // 범위 과다는 경고다, 실패가 아니다. 이미 그렇게 초기화돼 굴러가는 프로젝트를
   // 여기서 막으면 사용자는 doctor 를 안 돌리게 될 뿐이다 — 대신 눈에 띄게 남긴다.
   const scope = await broadScopeFindings(project);
-  result.warnings = [...checkerWarnings, ...(scope.broad ? scope.reasons.map((reason) => `WARN ${reason}`) : [])];
+  result.warnings = [...(versions.notice ? [`WARN ${versions.notice.replace(/^안내: /, "")}`] : []), ...checkerWarnings, ...(scope.broad ? scope.reasons.map((reason) => `WARN ${reason}`) : [])];
   if (scope.broad && lock?.value.broad_scope_override) result.warnings.push(`WARN 이 범위는 init 시점(${lock.value.broad_scope_override.allowed_at})에 --allow-broad-scope 로 명시 승인됐습니다.`);
   if (checkerReport.status === "version_too_old") result.status = "checker_update_required";
   print(result);
@@ -2395,17 +2414,61 @@ function testAdvisories(test, lock) {
   return out;
 }
 
+/**
+ * ④ 커밋 전 검증 — 의존성 파일이 승인 설치 영수증과 맞는가(04a 4절). 커밋 훅과 CI 가 같은 검사를 하므로
+ * Claude Code·Codex·사람의 터미널 모두에게 똑같이 걸린다(실행 전 훅이 없는 도구의 기준선).
+ *
+ * - match / removal_only(지우기만 함) → 통과
+ * - 영수증이 하나도 없는 기존 프로젝트 → 처음 한 번은 안내만 하고(알림 영수증을 남긴다) gg package baseline 을 권한다.
+ *   그 뒤에도 영수증이 없으면 막는다(20).
+ * - changed → 막는다(20). 영수증의 잠금 지문이 실제 파일과 다르면 위조·손으로 고친 잠금도 여기서 걸린다.
+ */
+async function dependencyReceiptCheck(project) {
+  const state = await dependencyState(project);
+  const receipts = await dependencyReceipts(project);
+  const humanApprovals = receipts.flatMap(({ name, value }) => (Array.isArray(value.approvals) ? value.approvals : []).map((approval) => ({ receipt: `evidence/${name}`, kind: approval.kind, reason: approval.reason ?? null, packages: approval.packages ?? null, requested: value.requested ? `${value.requested.ecosystem}:${value.requested.name}@${value.requested.version}` : (value.kind === "package_baseline" ? "baseline" : null) })));
+  const base = { human_approvals: humanApprovals, receipt_count: receipts.length };
+  if (!receipts.length) {
+    if (!state.present) return { status: "no_dependencies", blocking: false, ...base };
+    let notices = [];
+    try { notices = (await readdir(join(project, "evidence"))).filter((name) => name.endsWith("-dependency-notice.json")); } catch { notices = []; }
+    if (!notices.length) {
+      const notice = await writeReceipt(project, "dependency-notice", { kind: "dependency_notice", status: "first_notice", reason: "승인 설치 영수증이 없는 기존 프로젝트입니다. 이번 한 번은 막지 않습니다.", dependency_files: Object.keys(state.files) });
+      return { status: "first_notice", blocking: false, notice, advisory: "안내: 이 프로젝트에는 승인 설치 영수증이 없습니다. 이번 한 번은 막지 않습니다. gg package baseline 으로 지금 의존성을 체커로 검사해 기준 영수증을 만드세요(다음 검증부터는 영수증이 없으면 막힙니다).", ...base };
+    }
+    return { status: "missing_receipt", blocking: true, reason: "의존성 파일이 있는데 승인 설치 영수증이 없습니다. gg package baseline 으로 기준 영수증을 만들거나 gg package add 로 설치하세요.", files: Object.keys(state.files), ...base };
+  }
+  const latest = receipts.at(-1);
+  const comparison = compareDependencyState(state, latest.value.dependency_state);
+  if (comparison.status === "changed") {
+    return { status: "changed", blocking: true, reason: "의존성 파일이 승인 설치 영수증과 다릅니다. `gg package add`로 설치하세요.", latest_receipt: `evidence/${latest.name}`, added: comparison.added.slice(0, 20), ...base };
+  }
+  return { status: comparison.status, blocking: false, latest_receipt: `evidence/${latest.name}`, ...base };
+}
+
 async function verifyCommand(options) {
   const project = projectPath(options);
   const lock = (await getLock(project)).value;
-  // 하네스가 막는 것은 넷뿐이다(04a 0-1). 언어·런타임 위반과 하네스 변조는 policyCheck(10), 의존성 영수증은 20,
-  // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다.
+  // 깔린 판 알림(04a 6절) — 출력 맨 위.
+  const versions = await harnessVersions(lock);
+  const out = (fields) => print({ harness_versions: versions, ...fields });
+  // 하네스가 막는 것은 넷뿐이다(04a 0-1). ① 언어·런타임 위반과 ③ 하네스 변조는 policyCheck(10), ④ 의존성 영수증은 20,
+  // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다. ② 패키지 차단은 gg package add 가 막고 ④가 확인한다.
   const policyFailures = await policyCheck(project, lock);
-  const advisories = [...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
+  const advisories = [...(versions.notice ? [versions.notice] : []), ...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
   if (policyFailures.length) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", policy_failures: policyFailures, advisories });
-    print({ status: "blocked", policy_failures: policyFailures, advisories, receipt });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", harness_versions: versions, policy_failures: policyFailures, advisories });
+    out({ status: "blocked", policy_failures: policyFailures, advisories, receipt });
     process.exitCode = EXIT.POLICY_OR_RUNTIME;
+    return;
+  }
+  const dependencies = await dependencyReceiptCheck(project);
+  if (dependencies.advisory) advisories.push(dependencies.advisory);
+  if (dependencies.human_approvals.length) advisories.push(`안내: 사람 승인으로 설치·기준 처리된 항목이 ${dependencies.human_approvals.length}건 있습니다(dependency_receipts.human_approvals). 배포 전 검토에서 확인하세요.`);
+  if (dependencies.blocking) {
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "dependency_unreceipted", harness_versions: versions, dependency_receipts: dependencies, advisories });
+    out({ status: "blocked", reason: dependencies.reason, dependency_receipts: dependencies, advisories, receipt, next: "의존성은 gg package add 로만 바꿉니다. 기존 프로젝트는 gg package baseline 으로 기준 영수증을 먼저 만드세요." });
+    process.exitCode = EXIT.PACKAGE;
     return;
   }
   const test = lock.runtime_profile === "gg_standard"
@@ -2413,8 +2476,8 @@ async function verifyCommand(options) {
     : await runProjectTests(project, lock, options);
   advisories.push(...testAdvisories(test, lock));
   if (testFailed(test)) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", test, advisories });
-    print({ status: "blocked", test, advisories, receipt });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", harness_versions: versions, test, dependency_receipts: dependencies, advisories });
+    out({ status: "blocked", test, dependency_receipts: dependencies, advisories, receipt });
     process.exitCode = EXIT.TEST;
     return;
   }
@@ -2426,18 +2489,20 @@ async function verifyCommand(options) {
     const receipt = await writeReceipt(project, "verify", {
       kind: "verify",
       status: "ready_for_portal_scan",
+      harness_versions: versions,
       test,
       checker,
+      dependency_receipts: dependencies,
       final_release_decision: "portal_scan_required",
       advisories
     });
-    print({ status: "ready_for_portal_scan", test, checker, advisories, receipt, next: "Complete the final server-side security scan in the portal before release." });
+    out({ status: "ready_for_portal_scan", test, checker, dependency_receipts: dependencies, advisories, receipt, next: "Complete the final server-side security scan in the portal before release." });
     return;
   }
   const checker = options["skip-checker"] ? { status: "incomplete", reason: "체커를 생략했습니다. 보안 검증을 통과한 것으로 처리하지 않습니다." } : await runChecker(project, lock);
   const status = checker.status === "blocked" ? "blocked" : checker.status === "incomplete" ? "incomplete" : "review_required";
-  const receipt = await writeReceipt(project, "verify", { kind: "verify", status, test, checker, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible", advisories });
-  print({ status, test, checker, advisories, receipt, next: status === "review_required" ? "커밋은 가능하지만, 배포·이관은 사람 검토와 gg release 확인이 필요합니다." : "오류를 해결한 뒤 다시 gg verify를 실행하세요." });
+  const receipt = await writeReceipt(project, "verify", { kind: "verify", status, harness_versions: versions, test, checker, dependency_receipts: dependencies, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible", advisories });
+  out({ status, test, checker, dependency_receipts: dependencies, advisories, receipt, next: status === "review_required" ? "커밋은 가능하지만, 배포·이관은 사람 검토와 gg release 확인이 필요합니다." : "오류를 해결한 뒤 다시 gg verify를 실행하세요." });
   if (checker.status === "blocked") process.exitCode = EXIT.CHECKER_BLOCK;
   if (checker.status === "incomplete") process.exitCode = EXIT.CHECKER_INCOMPLETE;
 }

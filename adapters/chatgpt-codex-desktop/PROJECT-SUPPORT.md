@@ -8,7 +8,9 @@ source. The Harness applies the hard policy boundary at `gg build` and the Git
 gate; it does not claim to intercept every desktop-app file operation.
 
 1. Implement only files allowed by the recorded policy profile.
-2. Do not introduce another language runtime or install a package directly.
+2. Do not introduce another language runtime or install a package directly;
+   use `gg package add` and do not hand-edit dependency files or `evidence/`
+   receipts (the Git gate compares them).
 3. Run `gg build` before committing and use the Git gate/PR checks.
 4. Request the final security scan from the portal after development is complete.
 
