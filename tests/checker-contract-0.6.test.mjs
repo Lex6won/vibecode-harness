@@ -297,72 +297,122 @@ test("doctor 는 위협정보 상태를 보이고 없으면 경고한다", async
 });
 
 // ---------------------------------------------------------------------------
-// 3. gg package check — 종료코드가 아니라 JSON 으로 나눈다
+// 3. gg package check — 0.4.0: 하네스가 분류하지 않고 체커 gate 를 옮겨 적는다(04a 2절 대응표)
 // ---------------------------------------------------------------------------
 
-async function packageCheck(packageResult) {
-  const checker = await fakeChecker({ report: {}, packageResult });
+/** 패키지만 든 임시 폴더를 검사한 체커 결과 — gate 와, 검사를 맡긴 패키지의 checks[] 행. */
+function packageScanReport(gate, check = {}) {
+  return {
+    schema_version: 1,
+    engine_version: "0.6.7",
+    scanned_files: ["package.json"],
+    skipped_files: [],
+    summary: { finding_count: 0 },
+    dependency_check: { mode: "local", packages_parsed: 1, intel: { state: "ok" } },
+    dependency_audit: { audits: [{ ecosystem: "npm", checks: check === null ? [] : [{ name: "left-pad", version: "1.3.0", ecosystem: "npm", checked: true, verdict: "checked_clean", vulnerability_count: 0, in_kev: false, ...check }] }] },
+    gate: { verdict: "approved", reason: "조치할 항목이 없습니다.", complete: true, blocked_dependency: false, blocked_source: false, block_reasons: [], conditional_criteria: [], dependency_unchecked: 0, dependency_vulnerable: 0, dependency_not_found: 0, intel_gap: "", malicious_possible: [], ...gate }
+  };
+}
+
+async function packageCheck(report, scanExit = 0) {
+  const checker = await fakeChecker({ report, scanExit });
   const project = await makeProject(checker.env);
+  await writeFile(join(project, "scan"),
+    "import('node:fs').then((fs) => { fs.writeFileSync('scan-args.json', JSON.stringify(process.argv.slice(2))); const dir = process.argv[2]; const files = fs.readdirSync(dir); fs.writeFileSync('scan-input.json', JSON.stringify(Object.fromEntries(files.map((f) => [f, fs.readFileSync(dir + '/' + f, 'utf8')])))); process.stdout.write(process.env.GG_TEST_CHECKER_REPORT + '\\n'); process.exitCode = Number(process.env.GG_TEST_CHECKER_EXIT || 0); });\n");
   try {
     const run = await runGg(project, ["package", "check", "--ecosystem", "npm", "--name", "left-pad", "--version", "1.3.0"], checker.env);
-    return { run, out: printed(run), receipt: await latestReceipt(project, "-package-check.json") };
+    const args = JSON.parse(await readFile(join(project, "scan-args.json"), "utf8").catch(() => "[]"));
+    const input = JSON.parse(await readFile(join(project, "scan-input.json"), "utf8").catch(() => "{}"));
+    return { run, out: printed(run), receipt: await latestReceipt(project, "-package-check.json"), args, input };
   } finally {
     await cleanup(project, checker.directory);
   }
 }
 
-test("package check: checked=false(위협정보 없음)는 차단이 아니라 incomplete(41)", async () => {
-  const { run, out, receipt } = await packageCheck({ verdict: "review_required", checked: false, requires_review: true, vulnerability_count: 0, check_mode: "local", exit_code: 1 });
-  assert.equal(run.code, EXIT.CHECKER_INCOMPLETE, run.stdout + run.stderr);
-  assert.equal(out.status, "incomplete");
-  assert.match(out.reason, /판정하지 못했습니다/);
-  assert.equal(receipt.check_mode, "local");
-  assert.equal(receipt.checker_version, "0.6.1");
+test("package check: 패키지 하나를 고정한 임시 폴더를 gvskb scan --deps local --fail-on never 로 넘긴다", async () => {
+  const { run, args, input } = await packageCheck(packageScanReport({}));
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+  assert.ok(args[0] && !args[0].startsWith("--"), "검사 대상 폴더가 첫 인자다(하위 명령 scan 은 가짜 체커의 파일 이름)");
+  for (const flag of ["--format", "json", "--stdout", "--deps", "local", "--fail-on", "never", "--env", "E1"]) assert.ok(args.includes(flag), `${flag} 가 없다: ${args.join(" ")}`);
+  assert.ok(!args.includes("--check-deps"));
+  assert.deepEqual(Object.keys(input), ["package.json"], "프로젝트 소스는 넘기지 않는다");
+  assert.deepEqual(JSON.parse(input["package.json"]).dependencies, { "left-pad": "1.3.0" });
 });
 
-test("package check: 취약·KEV·악성은 차단(20)", async () => {
-  for (const result of [
-    { verdict: "vulnerable", checked: true, vulnerability_count: 2, exit_code: 1 },
-    { verdict: "ok", checked: true, in_kev: true, exit_code: 2 },
-    { verdict: "malicious", checked: true, is_malicious_package: true, exit_code: 2 }
-  ]) {
-    const { run, out } = await packageCheck(result);
-    assert.equal(run.code, EXIT.PACKAGE, JSON.stringify(result) + run.stderr);
+test("package check: 미확인 패키지(gate.dependency_unchecked>0)는 차단이 아니라 incomplete(41)", async () => {
+  const { run, out, receipt } = await packageCheck(packageScanReport({ verdict: "conditional", conditional_criteria: ["unchecked"], dependency_unchecked: 1 }, { checked: false, verdict: "review_required" }));
+  assert.equal(run.code, EXIT.CHECKER_INCOMPLETE, run.stdout + run.stderr);
+  assert.equal(out.status, "incomplete");
+  assert.match(out.reason, /판정하지 못한 패키지/);
+  assert.equal(receipt.checker.check_mode, "local");
+  assert.equal(receipt.checker.version, "0.6.1");
+});
+
+test("package check: 체커 gate 가 의존성 사유로 차단(KEV·악성·CRITICAL)이면 차단(20)", async () => {
+  for (const [criteria, check] of [[["kev"], { in_kev: true, verdict: "vulnerable", vulnerability_count: 1 }], [["malicious"], { verdict: "malicious", is_malicious_package: true }], [["critical"], { verdict: "vulnerable", vulnerability_count: 1 }]]) {
+    const { run, out, receipt } = await packageCheck(packageScanReport({ verdict: "blocked", blocked_dependency: true, reason: `배포 불가 — ${criteria[0]}`, block_reasons: [{ package: "left-pad", version: "1.3.0", criteria }] }, check));
+    assert.equal(run.code, EXIT.PACKAGE, JSON.stringify(criteria) + run.stdout + run.stderr);
     assert.equal(out.status, "blocked");
+    assert.deepEqual(receipt.block_reasons[0].criteria, criteria);
   }
 });
 
-test("package check: 깨끗하면 passed(0), 검토 필요면 review_required(0)", async () => {
-  const clean = await packageCheck({ verdict: "ok", checked: true, vulnerability_count: 0, requires_review: false, check_mode: "local", exit_code: 0 });
+test("package check: 취약(HIGH 이하)은 하네스가 차단하지 않는다 — 체커 판정 조건부이면 review_required(0)", async () => {
+  // 0.3.0 은 vulnerability_count>0 이면 스스로 차단(20)했다. 판정은 체커 것이고 체커는 이것을 조건부로 낸다.
+  const { run, out, receipt } = await packageCheck(packageScanReport({ verdict: "conditional", conditional_criteria: ["vulnerable"], dependency_vulnerable: 1, reason: "차단 사유는 없습니다." }, { verdict: "vulnerable", vulnerability_count: 2, verdict_severity: "high" }));
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+  assert.equal(out.status, "review_required");
+  assert.deepEqual(out.conditional_criteria, ["vulnerable"]);
+  assert.equal(receipt.packages[0].verdict, "vulnerable");
+  assert.equal(receipt.packages[0].vulnerability_count, 2);
+  assert.match(out.next, /--approve-review/);
+});
+
+test("package check: 깨끗하면 passed(0), 체커가 조건부(이름 유사)면 review_required(0)", async () => {
+  const clean = await packageCheck(packageScanReport({}));
   assert.equal(clean.run.code, 0, clean.run.stdout + clean.run.stderr);
   assert.equal(clean.out.status, "passed");
-  const review = await packageCheck({ verdict: "review_required", checked: true, vulnerability_count: 0, requires_review: true, exit_code: 1 });
+  assert.match(clean.out.next, /gg package add/);
+  const review = await packageCheck(packageScanReport({ verdict: "conditional", conditional_criteria: ["suspicious_name"] }, { verdict: "suspicious_name" }));
   assert.equal(review.run.code, 0, review.run.stdout + review.run.stderr);
   assert.equal(review.out.status, "review_required");
 });
 
-test("package check: 특정 버전 악성 권고인데 설치 버전을 모르면 차단이 아니라 review_required(체커 0.6.2)", async () => {
-  // 체커가 권고의 영향 버전까지 대조하게 되면서, 버전 미고정은 악성 확정이 아니라 '판정 불가'로 온다.
-  const { run, out } = await packageCheck({
-    verdict: "checked_clean", checked: true, vulnerability_count: 0, requires_review: true, is_malicious_package: false,
-    malicious_possible: [{ id: "MAL-2026-2307", versions: ["0.30.4", "1.14.1"], reason: "version_unpinned" }],
-    check_mode: "local", exit_code: 1
-  });
+test("package check: 특정 버전 악성 권고인데 버전 미확인은 체커가 조건부로 낸다 — review_required 이고 권고 번호가 안내에 나온다", async () => {
+  const { run, out } = await packageCheck(packageScanReport({
+    verdict: "conditional", conditional_criteria: ["malicious_possible"],
+    malicious_possible: [{ name: "left-pad", version: "1.3.0", advisories: ["MAL-2026-2307"], versions: ["0.30.4", "1.14.1"] }]
+  }));
   assert.equal(run.code, 0, run.stdout + run.stderr);
   assert.equal(out.status, "review_required");
   assert.deepEqual(out.malicious_possible, ["MAL-2026-2307"], "the advisory id must reach the output");
   assert.match(out.next, /MAL-2026-2307/, "the next step must name the advisory, not just say proceed");
 });
 
-test("악성 차단은 체커가 적어 준 할 일을 그대로 안내한다", async () => {
-  const note = "악성으로 확정된 것은 아닙니다 — 공식 저장소에서 이름을 확인하세요.";
-  const { run, out } = await packageCheck({
-    verdict: "malicious", is_malicious_package: true, checked: true, requires_review: true, note,
-    check_mode: "local", exit_code: 2
-  });
+test("악성 차단은 체커가 적어 준 할 일(block_reasons[].action)을 그대로 안내한다", async () => {
+  const action = "악성으로 확정된 것은 아닙니다 — 공식 저장소에서 이름을 확인하세요.";
+  const { run, out } = await packageCheck(packageScanReport({ verdict: "blocked", blocked_dependency: true, block_reasons: [{ package: "left-pad", version: "1.3.0", criteria: ["malicious"], action }] }, { verdict: "malicious", is_malicious_package: true }));
   assert.equal(run.code, 20, run.stdout + run.stderr);
   assert.equal(out.status, "blocked");
-  assert.equal(out.next, note);
+  assert.equal(out.next, action);
+});
+
+test("package check: 표 밖의 결과는 전부 incomplete(41) — gate 없음·판정 불가·범위 결손·소스 차단·맡긴 패키지 누락·JSON 아님", async () => {
+  const cases = [
+    [{ ...packageScanReport({}), gate: undefined }, /gate/],
+    [packageScanReport({ verdict: "undetermined", intel_gap: "missing" }), /위협정보 캐시 없음/],
+    [packageScanReport({ complete: false }), /온전하지 않습니다/],
+    [packageScanReport({ blocked_source: true }), /소스 차단/],
+    [packageScanReport({ verdict: "blocked", blocked_dependency: false, reason: "Electron" }), /의존성이 아닙니다/],
+    [packageScanReport({}, null), /체커 결과에 없습니다/],
+    [packageScanReport({ verdict: "approved_with_notes" }), /읽을 수 없습니다/]
+  ];
+  for (const [report, pattern] of cases) {
+    const { run, out } = await packageCheck(report);
+    assert.equal(run.code, EXIT.CHECKER_INCOMPLETE, run.stdout + run.stderr);
+    assert.equal(out.status, "incomplete");
+    assert.match(out.reason, pattern);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -502,18 +552,22 @@ test("L3·L5: 패키지 검사 생략(mode=off)과 비판정 종료코드(64·66
   }
 });
 
-test("M5: package check 는 종료코드와 교차 확인한다 — JSON 통과·종료 2 는 차단, 충돌 기록", async () => {
-  const { run, out, receipt } = await packageCheck({ verdict: "ok", checked: true, vulnerability_count: 0, requires_review: false, exit_code: 2 });
-  assert.equal(run.code, EXIT.PACKAGE, run.stdout + run.stderr);
-  assert.equal(out.status, "blocked");
-  assert.deepEqual(receipt.checker_exit_conflict, { exit_code: 2, json_status: "passed" });
-  // 취약(JSON)·종료 1 은 정상 조합 — 충돌 아님. severity 는 영수증에 남는다.
-  const vulnerable = await packageCheck({ verdict: "vulnerable", verdict_severity: "high", checked: true, vulnerability_count: 1, exit_code: 1 });
-  assert.equal(vulnerable.receipt.checker_exit_conflict, null);
-  assert.equal(vulnerable.receipt.severity, "high");
-  const suspicious = await packageCheck({ verdict: "suspicious_name", verdict_severity: "medium", checked: true, vulnerability_count: 0, requires_review: true, exit_code: 1 });
+test("M5: package check 는 종료코드와 교차 확인한다 — gate 통과·종료 2(--fail-on never 인데)는 통과가 아니라 incomplete, 충돌 기록", async () => {
+  // 0.3.0 은 check-package 종료코드 2 를 '차단'으로 올렸다. 0.4.0 은 --fail-on never 로 부르므로 0 이 아닌
+  // 종료코드는 판정과 맞지 않는 결과다 — 통과로 읽지 않고(41) 충돌을 영수증에 남긴다.
+  const { run, out, receipt } = await packageCheck(packageScanReport({}), 2);
+  assert.equal(run.code, EXIT.CHECKER_INCOMPLETE, run.stdout + run.stderr);
+  assert.equal(out.status, "incomplete");
+  assert.deepEqual(receipt.checker_exit_conflict, { exit_code: 2, verdict: "approved" });
+  // 차단은 종료코드보다 먼저다 — gate 차단·종료 2 는 차단(20)이고 충돌이 아니다.
+  const blocked = await packageCheck(packageScanReport({ verdict: "blocked", blocked_dependency: true, block_reasons: [{ package: "left-pad", version: "1.3.0", criteria: ["kev"] }] }, { in_kev: true }), 2);
+  assert.equal(blocked.run.code, EXIT.PACKAGE);
+  assert.equal(blocked.receipt.checker_exit_conflict, null);
+  // 정상 조합(조건부·종료 0)은 충돌이 아니고, 패키지별 판정은 영수증에 남는다.
+  const suspicious = await packageCheck(packageScanReport({ verdict: "conditional", conditional_criteria: ["suspicious_name"] }, { verdict: "suspicious_name" }));
   assert.equal(suspicious.out.status, "review_required");
-  assert.equal(suspicious.receipt.severity, "medium");
+  assert.equal(suspicious.receipt.checker_exit_conflict, null);
+  assert.equal(suspicious.receipt.packages[0].verdict, "suspicious_name");
 });
 
 test("H4: checker_env 는 GVSKB_* 만 받고, 지문이 깨진 사본의 env 는 doctor 가 쓰지 않는다", async () => {

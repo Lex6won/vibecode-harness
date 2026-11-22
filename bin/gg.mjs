@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, parse, resolve, relative, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { CHECKER_STATUS_BY_VERDICT, MIN_CHECKER_VERSION, buildCheckerEvidence, checkerVersionSatisfies, parseCheckerVersion } from "../lib/checker-evidence.mjs";
+import { CHECKER_STATUS_BY_VERDICT, MIN_CHECKER_VERSION, PACKAGE_EXIT_BY_STATUS, buildCheckerEvidence, checkerVersionSatisfies, decidePackageGate, parseCheckerVersion } from "../lib/checker-evidence.mjs";
 import { cleanupSupersededBundleFiles, installationState, verifyBundle } from "../lib/release-integrity.mjs";
 import {
   ALL_CODE_EXTENSIONS,
@@ -898,112 +898,146 @@ async function runChecker(project, lock, baseEnv = process.env) {
   return { status: "review_required", reportPath, ...common, conditional_criteria: evidence.checker_conditional_criteria };
 }
 
+// ---------------------------------------------------------------------------
+// 패키지 — 막고(금지 목록·직접 설치 차단), 넘기고(판정은 체커 gate), 남긴다(영수증). 판정하지 않는다.
+// ---------------------------------------------------------------------------
+
+const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
+const PYPI_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const NPM_EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const PYPI_EXACT_VERSION = /^(?:\d+!)?\d+(?:\.\d+)*(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)\d*)?(?:[-_.]?(?:post|rev|r)\d*)?(?:[-_.]?dev\d*)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$/i;
+
+/** 이름과 **정확한** 버전만 받는다 — 범위·태그·생략은 거부한다. 이름이 `-` 로 시작해 npm·pip 옵션으로 읽히는 일도 여기서 막힌다. */
+function requestedPackage(options) {
+  const ecosystem = String(options.ecosystem || "").toLowerCase();
+  const name = typeof options.name === "string" ? options.name.trim() : "";
+  const version = typeof options.version === "string" ? options.version.trim() : "";
+  if (!["npm", "pypi"].includes(ecosystem)) throw new Error("--ecosystem은 npm 또는 pypi여야 합니다.");
+  if (!name || !version) throw new Error("--name과 정확한 --version을 입력하세요. 최신 태그나 버전 생략은 허용하지 않습니다.");
+  if (!(ecosystem === "npm" ? NPM_NAME : PYPI_NAME).test(name)) throw new Error(`패키지 이름 형식이 올바르지 않습니다: ${name}`);
+  if (!(ecosystem === "npm" ? NPM_EXACT_VERSION : PYPI_EXACT_VERSION).test(version)) throw new Error(`정확한 버전만 받습니다(범위·태그 불가): ${version}`);
+  return { ecosystem, name, version };
+}
+
+function checkerEnvGrade(lock) {
+  return lock.level === "L3" ? "E2" : "E1";
+}
+
+/**
+ * check·add·baseline 의 공통 전제: 정책 지문, 금지 목록, 번들 무결성, checker_env, 체커 위치·버전.
+ * 실패하면 영수증을 남기고 출력·종료코드를 정한 뒤 null 을 돌려준다.
+ */
+async function packagePreflight(project, receiptName, kind, subject, packages = []) {
+  const lock = (await getLock(project)).value;
+  const stop = async (status, exitCode, fields) => {
+    const receipt = await writeReceipt(project, receiptName, { kind, status, ...subject, ...fields });
+    print({ status, ...subject, ...fields, receipt });
+    process.exitCode = exitCode;
+    return null;
+  };
+  const policyFailures = await policyCheck(project, lock);
+  if (policyFailures.length) return stop("blocked", EXIT.POLICY_OR_RUNTIME, { policy_failures: policyFailures, reason: "정책 검사에 실패했습니다." });
+  const policy = await packagePolicy(project);
+  for (const item of packages) {
+    if (new Set((policy.denied?.[item.ecosystem] || []).map((entry) => entry.toLowerCase())).has(item.name.toLowerCase())) {
+      return stop("blocked", EXIT.PACKAGE, { reason: `기관 기본 차단 패키지입니다(${item.name}). 대체안 또는 예외 검토를 사용하세요.` });
+    }
+  }
+  const bundle = await runningBundleStatus();
+  if (!["developer_install", "verified"].includes(bundle.status)) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, { reason: "설치된 승인 번들의 무결성을 확인할 수 없습니다. 공식 복구 설치 후 다시 시도하세요.", bundle });
+  const { env, overrides: checkerEnv, error: checkerEnvError } = await checkerEnvForProject(project);
+  if (checkerEnvError) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, { reason: `기관 프로파일의 checker_env 를 적용할 수 없습니다 — ${checkerEnvError}` });
+  const checker = await checkerCommand(env);
+  if (!checker) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, { reason: "vibecode-checker(gvskb)를 찾을 수 없습니다. 체커 없이는 패키지를 판정하지 않습니다." });
+  const info = await checkerStatusInfo(checker, env, project);
+  const versionFailure = checkerVersionFailure(info);
+  if (versionFailure) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, { reason: versionFailure, checker_version: info.version });
+  return { lock, policy, env, checkerEnv, checker, info };
+}
+
+/**
+ * 패키지만 든 임시 폴더를 체커로 검사한다(04a 2절). 프로젝트 소스는 넘기지 않는다.
+ * `--deps local` — 패키지 판정은 로컬 위협정보로만 한다(네트워크 0). `--fail-on never` — 판정은 gate 에서 읽는다.
+ */
+async function scanPackageFolder(project, lock, pre, folder) {
+  const args = ["scan", folder, "--format", "json", "--stdout", "--deps", "local", "--fail-on", "never", "--env", checkerEnvGrade(lock)];
+  const result = await run(pre.checker.command, args, { cwd: project, env: pre.env });
+  let report = null;
+  if (result.code !== null && ![64, 66].includes(result.code)) {
+    try { report = JSON.parse(result.stdout); } catch { report = null; }
+  }
+  return {
+    report,
+    exitCode: result.code,
+    reportSha256: createHash("sha256").update(result.stdout || "").digest("hex"),
+    stderr: String(result.stderr || "").slice(-2000),
+    checker: {
+      source: pre.checker.source === "bundled" ? "bundled_gvskb" : "system_gvskb",
+      version: pre.info.version,
+      env: checkerEnvGrade(lock),
+      exit_code: result.code,
+      check_mode: typeof report?.dependency_check?.mode === "string" ? report.dependency_check.mode : null,
+      engine_version: typeof report?.engine_version === "string" ? report.engine_version : null,
+      checker_env: pre.checkerEnv,
+      status_source: pre.info.source
+    }
+  };
+}
+
+/** 사람이 할 일 — 판정은 체커 것을 그대로 옮기고, 할 일만 덧붙인다. */
+function packageNextStep(decision, command) {
+  if (decision.status === "blocked") {
+    const action = decision.block_reasons.map((row) => row?.action).find(Boolean);
+    if (action) return String(action);
+    const upgrades = decision.block_reasons.filter((row) => row?.recommended_version).map((row) => `${row.package} → ${row.recommended_version}`);
+    return upgrades.length ? `권고 버전으로 바꾸거나 대체 패키지를 선택하세요: ${upgrades.slice(0, 3).join(", ")}` : "대체 패키지 또는 승인된 예외 검토를 선택하세요.";
+  }
+  if (decision.status === "incomplete") return "판정하지 못한 것은 '안전'이 아닙니다. 사유를 해소한 뒤(위협정보 갱신·반입 등) 다시 실행하세요.";
+  const malicious = (decision.gate?.malicious_possible || []).flatMap((row) => Array.isArray(row?.advisories) ? row.advisories : []).filter(Boolean);
+  if (decision.status === "review_required") {
+    const head = malicious.length ? `악성 권고(${malicious.slice(0, 3).join(", ")})가 있습니다. 공식 저장소에서 의도한 정상 패키지인지 확인하세요. ` : "";
+    return command === "check"
+      ? `${head}체커 판정 조건부입니다. 설치하려면 사람이 직접 gg package add … --approve-review "<사유>" 를 실행해야 합니다.`
+      : `${head}체커 판정 조건부라 설치하지 않았습니다. 사람이 사유를 확인한 뒤 직접 --approve-review "<사유>" 를 붙여 다시 실행하세요(AI 도구는 이 플래그를 쓸 수 없습니다).`;
+  }
+  return command === "check" ? "gg package add --ecosystem <생태계> --name <이름> --version <버전> 으로 설치하세요(잠금 그대로·설치 스크립트 끔)." : "설치를 마쳤습니다.";
+}
+
+async function packageCheckCommand(options, project) {
+  const requested = requestedPackage(options);
+  const subject = { name: requested.name, version: requested.version, ecosystem: requested.ecosystem };
+  const pre = await packagePreflight(project, "package-check", "package_check", subject, [requested]);
+  if (!pre) return;
+  const folder = await mkdtemp(join(tmpdir(), "gg-package-check-"));
+  try {
+    if (requested.ecosystem === "npm") {
+      await writeJson(join(folder, "package.json"), { name: "gg-package-check", version: "0.0.0", private: true, dependencies: { [requested.name]: requested.version } });
+    } else {
+      await writeFile(join(folder, "requirements.txt"), `${requested.name}==${requested.version}\n`, "utf8");
+    }
+    const scan = await scanPackageFolder(project, pre.lock, pre, folder);
+    const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected: [requested] });
+    const next = packageNextStep(decision, "check");
+    const receipt = await writeReceipt(project, "package-check", {
+      kind: "package_check", status: decision.status, reason: decision.reason, ...subject,
+      checker: scan.checker, report_sha256: scan.reportSha256,
+      gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria,
+      packages: decision.packages, missing: decision.missing, checker_exit_conflict: decision.exit_conflict,
+      ...(decision.status === "incomplete" && scan.stderr ? { stderr: scan.stderr } : {})
+    });
+    const maliciousPossible = (decision.gate?.malicious_possible || []).flatMap((row) => Array.isArray(row?.advisories) ? row.advisories : []).filter(Boolean);
+    print({ status: decision.status, reason: decision.reason, ...subject, gate_verdict: decision.gate?.verdict ?? null, conditional_criteria: decision.conditional_criteria, block_reasons: decision.block_reasons, malicious_possible: maliciousPossible, receipt, next });
+    process.exitCode = PACKAGE_EXIT_BY_STATUS.check[decision.status];
+  } finally {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function packageCommand(options) {
   const project = projectPath(options);
   const action = options._[0];
-  const ecosystem = String(options.ecosystem || "").toLowerCase();
-  const name = String(options.name || "").trim();
-  const version = String(options.version || "").trim();
-  if (action !== "check") throw new Error("현재 지원하는 패키지 명령은 'gg package check'뿐입니다. 설치는 승인된 설치기 또는 별도 패키지 작업에서 처리합니다.");
-  if (!["npm", "pypi"].includes(ecosystem)) throw new Error("--ecosystem은 npm 또는 pypi여야 합니다.");
-  if (!name || !version) throw new Error("--name과 정확한 --version을 입력하세요. 최신 태그나 버전 생략은 허용하지 않습니다.");
-  const lock = (await getLock(project)).value;
-  const policyFailures = await policyCheck(project, lock);
-  if (policyFailures.length) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "blocked", policy_failures: policyFailures, name, version, ecosystem });
-    print({ status: "blocked", policy_failures: policyFailures, receipt });
-    process.exitCode = EXIT.POLICY_OR_RUNTIME;
-    return;
-  }
-  const policy = await packagePolicy(project);
-  if (new Set(policy.denied[ecosystem].map((item) => item.toLowerCase())).has(name.toLowerCase())) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "blocked", reason: "기관 기본 차단 패키지", name, version, ecosystem });
-    print({ status: "blocked", reason: "기관 기본 차단 패키지입니다. 대체안 또는 예외 검토를 사용하세요.", name, version, ecosystem, receipt });
-    process.exitCode = EXIT.PACKAGE;
-    return;
-  }
-  const bundle = await runningBundleStatus();
-  if (!["developer_install", "verified"].includes(bundle.status)) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "incomplete", reason: "설치된 승인 번들의 무결성을 확인할 수 없습니다.", bundle });
-    print({ status: "incomplete", reason: "설치된 승인 번들의 무결성을 확인할 수 없습니다. 공식 복구 설치 후 다시 시도하세요.", receipt });
-    process.exitCode = EXIT.CHECKER_INCOMPLETE;
-    return;
-  }
-  const { env, overrides: checkerEnv, error: checkerEnvError } = await checkerEnvForProject(project);
-  if (checkerEnvError) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "incomplete", reason: checkerEnvError, name, version, ecosystem });
-    print({ status: "incomplete", reason: `기관 프로파일의 checker_env 를 적용할 수 없습니다 — ${checkerEnvError}`, receipt });
-    process.exitCode = EXIT.CHECKER_INCOMPLETE;
-    return;
-  }
-  const checker = await checkerCommand(env);
-  if (!checker) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "incomplete", reason: "vibecode-checker를 찾을 수 없습니다.", name, version, ecosystem });
-    print({ status: "incomplete", reason: "체커가 없어 패키지 설치를 승인할 수 없습니다.", receipt });
-    process.exitCode = EXIT.CHECKER_INCOMPLETE;
-    return;
-  }
-  const info = await checkerStatusInfo(checker, env, project);
-  const versionFailure = checkerVersionFailure(info);
-  if (versionFailure) {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "incomplete", reason: versionFailure, name, version, ecosystem, checker_version: info.version });
-    print({ status: "incomplete", reason: versionFailure, receipt });
-    process.exitCode = EXIT.CHECKER_INCOMPLETE;
-    return;
-  }
-  const result = await run(checker.command, ["check-package", name, "--ecosystem", ecosystem, "--version", version, "--env", lock.level === "L3" ? "E2" : "E1"], { cwd: project, env });
-  let decision;
-  try { decision = JSON.parse(result.stdout); }
-  catch {
-    const receipt = await writeReceipt(project, "package-check", { kind: "package_check", status: "incomplete", reason: "체커 패키지 결과를 읽을 수 없습니다.", name, version, ecosystem, stderr: result.stderr.slice(-2000) });
-    print({ status: "incomplete", reason: "체커 패키지 결과를 읽을 수 없습니다.", receipt });
-    process.exitCode = EXIT.CHECKER_INCOMPLETE;
-    return;
-  }
-  // 47차 — 체커 `check-package` 는 '취약'과 '판정 불가'를 둘 다 종료코드 1 로 낸다. 종료코드로 나누면
-  // 위협정보가 없는 PC 에서 모든 패키지가 '차단'으로 보인다(실측). JSON 으로 나눈다:
-  //   checked=false → 판정 불가(incomplete) · 악성·거부·미존재·KEV → 차단 · 취약 → 차단 · 검토 필요 → review_required
-  const hardBlock = ["malicious", "registry_rejected", "not_found"].includes(decision.verdict) || Boolean(decision.in_kev) || Boolean(decision.is_malicious_package);
-  const vulnerable = Number(decision.vulnerability_count || 0) > 0 || decision.verdict === "vulnerable";
-  const unchecked = decision.checked === false && !hardBlock;
-  const checkMode = typeof decision.check_mode === "string" ? decision.check_mode : null;
-  // 특정 버전을 지목한 악성 권고가 있는데 이 버전의 해당 여부를 판정하지 못했다 — 통과로 읽히면 안 된다.
-  const maliciousPossible = Array.isArray(decision.malicious_possible) ? decision.malicious_possible.map((row) => String(row?.id ?? "")).filter(Boolean) : [];
-  let status;
-  let reason = null;
-  if (hardBlock || vulnerable) status = "blocked";
-  else if (unchecked) {
-    status = "incomplete";
-    reason = `체커가 이 패키지를 판정하지 못했습니다(위협정보 없음 또는 조회 실패, check_mode=${checkMode || "미상"}). '안전'이 아닙니다 — gvskb update-intel 또는 GVSKB_INTEL_DIR 반입 후 다시 확인하세요.`;
-  } else if (decision.requires_review) status = "review_required";
-  else status = "passed";
-  // 종료코드 교차 확인(M5) — scan 과 같은 규칙. 체커 check-package: 0 통과 · 1 취약/판정 불가/검토 · 2 차단.
-  // JSON 이 '통과'인데 종료코드가 2 면 차단으로 올리고 충돌을 남긴다. 반대 방향(JSON 차단·종료 0)도 차단이다.
-  let exitConflict = null;
-  if (Number.isInteger(result.code)) {
-    const exitStatus = result.code === 2 ? "blocked" : result.code === 1 ? "review_required" : result.code === 0 ? "passed" : null;
-    const rank = { blocked: 3, incomplete: 2, review_required: 1, passed: 0 };
-    if (exitStatus && exitStatus !== status && !(status === "incomplete" && exitStatus === "review_required") && !(status === "blocked" && exitStatus === "review_required" && vulnerable)) {
-      exitConflict = { exit_code: result.code, json_status: status };
-      if (rank[exitStatus] > rank[status]) status = exitStatus;
-    }
-  }
-  const receipt = await writeReceipt(project, "package-check", {
-    kind: "package_check", status, reason, name, version, ecosystem, checker: checker.source === "bundled" ? "bundled_gvskb" : "system_gvskb", checker_exit_code: result.code,
-    checker_exit_conflict: exitConflict,
-    checker_version: info.version, check_mode: checkMode, checker_env: checkerEnv,
-    verdict: decision.verdict, severity: decision.verdict_severity ?? null, requires_review: Boolean(decision.requires_review), in_kev: Boolean(decision.in_kev), checked: Boolean(decision.checked),
-    vulnerability_count: Number(decision.vulnerability_count || 0), malicious_possible: maliciousPossible
-  });
-  // 악성 차단은 체커가 종류별로 할 일을 적어 준다(확정 / 버전 미확인 / 구형식 위협정보).
-  const next = status === "blocked" && decision.is_malicious_package && decision.note ? String(decision.note)
-    : status === "blocked" ? "대체 패키지 또는 승인된 예외 검토를 선택하세요."
-    : status === "incomplete" ? "위협정보를 갱신·반입한 뒤 다시 gg package check 를 실행하세요."
-      : maliciousPossible.length ? `악성 권고(${maliciousPossible.slice(0, 3).join(", ")})가 있습니다. 공식 저장소에서 의도한 정상 패키지인지 확인한 뒤 승인된 설치 절차에서 진행하세요.`
-        : "패키지 설치는 승인된 설치 절차에서 진행하세요.";
-  print({ status, reason, name, version, ecosystem, verdict: decision.verdict, checked: Boolean(decision.checked), check_mode: checkMode, requires_review: Boolean(decision.requires_review), malicious_possible: maliciousPossible, receipt, next });
-  if (status === "blocked") process.exitCode = EXIT.PACKAGE;
-  if (status === "incomplete") process.exitCode = EXIT.CHECKER_INCOMPLETE;
+  if (action === "check") return packageCheckCommand(options, project);
+  throw new Error("지원하는 패키지 명령은 'gg package check' 입니다.");
 }
 
 async function bundleCommand(options) {
