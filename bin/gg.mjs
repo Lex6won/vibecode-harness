@@ -17,6 +17,20 @@ import {
   policyProfileForRuntime,
   runtimeFailureForCommand
 } from "../lib/policy-engine.mjs";
+import {
+  DEFAULT_APPROVED_REGISTRIES,
+  NPM_DECLARED_GROUPS,
+  compareDependencyState,
+  dependencyState,
+  hashedRequirementsText,
+  normalizePypiName,
+  npmChangedEntries,
+  npmLockEntries,
+  npmSourceFailures,
+  parseRequirements,
+  pipReportPackages,
+  upsertRequirement
+} from "../lib/dependency-state.mjs";
 
 const EXIT = Object.freeze({
   OK: 0,
@@ -151,6 +165,7 @@ const TRUST_PATH = join(HARNESS_ROOT, "shared", "trust", "approved-signers.json"
 const RELEASE_INTEGRITY_PATH = join(HARNESS_ROOT, "lib", "release-integrity.mjs");
 const POLICY_ENGINE_PATH = join(HARNESS_ROOT, "lib", "policy-engine.mjs");
 const CHECKER_EVIDENCE_PATH = join(HARNESS_ROOT, "lib", "checker-evidence.mjs");
+const DEPENDENCY_STATE_PATH = join(HARNESS_ROOT, "lib", "dependency-state.mjs");
 const BUNDLED_CHECKER_PATH = join(HARNESS_ROOT, "checker", process.platform === "win32" ? "gvskb.exe" : "gvskb");
 const BUNDLED_PYTHON_PATH = join(HARNESS_ROOT, "runtime", process.platform === "win32" ? "python.exe" : "python");
 // Kept for legacy diagnostic wording; profile-aware validation below is authoritative.
@@ -212,7 +227,14 @@ function usage() {
   node bin/gg.mjs doctor [--project <폴더>]
   node bin/gg.mjs start --project <폴더> --brief <업무 설명>
   node bin/gg.mjs design --project <폴더> [--database yes|no] [--admin yes|no] [--external-api yes|no] [--confirm]
-  node bin/gg.mjs package check --project <폴더> --ecosystem npm|pypi --name <패키지> --version <버전>
+  node bin/gg.mjs package check --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전>
+      설치하지 않고 체커 판정만 봅니다(차단 20 · 판정 불가 41 · 조건부/통과 0).
+  node bin/gg.mjs package add --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전> [--dev]
+      임시 폴더에서 풀고(코드 실행 없음) → 잠금 전체를 체커로 검사 → 통과한 잠금 그대로 설치(설치 스크립트 끔) → 영수증.
+      차단 20 · 판정 불가 41 · 조건부 42(설치 안 함) · 설치 실패 70(의존성 파일 되돌림). PyPI 는 프로젝트 .venv 가 있을 때만.
+      사람만: --approve-review "<사유>"(조건부 승인) · --allow-scripts <이름,…>(설치 스크립트 허용). AI 도구는 훅이 막습니다.
+  node bin/gg.mjs package baseline --project <폴더> [--approve-review "<사유>"]
+      영수증이 없는 기존 프로젝트의 지금 잠금 상태를 전수 검사해 기준 영수증을 만듭니다(설치하지 않음).
   node bin/gg.mjs bundle verify --bundle <승인 번들 폴더> [--trust <기관 공개키 목록>]
   node bin/gg.mjs bundle status --installed <설치 폴더> [--candidate <포털에서 받은 승인 번들 폴더>] [--trust <기관 공개키 목록>]
   node bin/gg.mjs bundle cleanup --bundle <설치 폴더> --previous-manifest <이전 승인 manifest> [--backup-dir <폴더>]
@@ -578,6 +600,7 @@ async function policyCheck(project, lock) {
   await digestCheck("policy_engine_sha256", join(project, ".vibecode-harness", "lib", "policy-engine.mjs"), "Project language policy engine copy is missing. Reapply the approved harness.", "Project language policy engine changed after initialization. Reapply the approved harness.");
   // lock.checker_evidence_sha256 · lock.claude_hook_sha256 — 모든 지문이 같은 규칙(없으면 실패)을 따른다.
   await digestCheck("checker_evidence_sha256", join(project, ".vibecode-harness", "lib", "checker-evidence.mjs"), "프로젝트의 체커 증적 구성 모듈 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "체커 증적 구성 모듈이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
+  await digestCheck("dependency_state_sha256", join(project, ".vibecode-harness", "lib", "dependency-state.mjs"), "프로젝트의 의존성 상태 모듈 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "의존성 상태 모듈이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
   if (lock.tools?.includes("claude-code")) {
     await digestCheck("claude_hook_sha256", join(project, ".vibecode-harness", "bin", "claude-pre-tool.mjs"), "Claude Code 훅 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "Claude Code 훅 사본이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
     // M1 — settings.json 은 지문 대상이 아니라서 훅 등록을 지워도 아무도 몰랐다. 현행 형식 항목(matcher 포함)이 있어야 한다.
@@ -1048,11 +1071,463 @@ async function packageCheckCommand(options, project) {
   }
 }
 
+/**
+ * 승인 레지스트리 — 기관 프로파일 `security.approved_registries`(0.4.0). 의존성 0 원칙이라 YAML 전체를 읽지 않고
+ * `approved_registries:` 아래 `npm:`·`pypi:` 목록의 `- "주소"` 줄만 읽는다. 못 읽으면 공식 레지스트리만 쓴다(좁히는 쪽).
+ */
+function parseApprovedRegistries(text) {
+  const result = { npm: [...DEFAULT_APPROVED_REGISTRIES.npm], pypi: [...DEFAULT_APPROVED_REGISTRIES.pypi] };
+  const lines = String(text || "").split(/\r?\n/);
+  const start = lines.findIndex((line) => /^\s*approved_registries\s*:\s*$/.test(line));
+  if (start === -1) return result;
+  const baseIndent = (lines[start].match(/^\s*/) || [""])[0].length;
+  const found = { npm: [], pypi: [] };
+  let current = null;
+  for (const line of lines.slice(start + 1)) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = (line.match(/^\s*/) || [""])[0].length;
+    if (indent <= baseIndent) break;
+    const key = line.match(/^\s*(npm|pypi)\s*:\s*$/);
+    if (key) { current = key[1]; continue; }
+    const item = line.match(/^\s*-\s*["']?(https:\/\/[^"'\s#]+\/)["']?\s*(?:#.*)?$/);
+    if (current && item) found[current].push(item[1]);
+  }
+  for (const ecosystem of ["npm", "pypi"]) if (found[ecosystem].length) result[ecosystem] = found[ecosystem];
+  return result;
+}
+
+async function approvedRegistries(project) {
+  const snapshot = join(project, ".vibecode-harness", "policy", "institution-profile.yaml");
+  const source = (await pathExists(snapshot)) ? snapshot : INSTITUTION_PROFILE_PATH;
+  try { return parseApprovedRegistries(await readFile(source, "utf8")); } catch { return { npm: [...DEFAULT_APPROVED_REGISTRIES.npm], pypi: [...DEFAULT_APPROVED_REGISTRIES.pypi] }; }
+}
+
+/** 사람 전용 플래그. 값이 없으면(빈 사유) 받지 않는다 — "왜 승인했는가"가 영수증의 핵심이다. */
+function humanOnlyOptions(options) {
+  const approve = options["approve-review"];
+  if (approve === true || (typeof approve === "string" && !approve.trim())) throw new Error("--approve-review 에는 사유를 적어야 합니다. 예: --approve-review \"권고 버전이 없고 내부망 전용이라 사용함\"");
+  const scripts = options["allow-scripts"];
+  if (scripts === true || (typeof scripts === "string" && !scripts.trim())) throw new Error("--allow-scripts 에는 설치 스크립트를 허용할 패키지 이름을 적어야 합니다(쉼표로 구분).");
+  return {
+    approveReview: typeof approve === "string" ? approve.trim() : null,
+    allowScripts: typeof scripts === "string" ? scripts.split(",").map((item) => item.trim()).filter(Boolean) : []
+  };
+}
+
+function approvalsFrom(human) {
+  const approvals = [];
+  if (human.approveReview) approvals.push({ kind: "review", by: "human", reason: human.approveReview });
+  if (human.allowScripts.length) approvals.push({ kind: "scripts", by: "human", packages: human.allowScripts });
+  return approvals;
+}
+
+async function fileSha256OrNull(path) {
+  return (await pathExists(path)) ? sha256(path) : null;
+}
+
+async function readTextOrNull(path) {
+  return (await pathExists(path)) ? readFile(path, "utf8") : null;
+}
+
+/** 설치 전 내용으로 되돌린다. 원래 없던 파일은 지운다. */
+async function restoreFiles(project, backups) {
+  for (const [name, content] of Object.entries(backups)) {
+    const path = join(project, name);
+    if (content === null) await rm(path, { force: true });
+    else await writeFile(path, content, "utf8");
+  }
+}
+
+function projectVenv(project) {
+  const scripts = process.platform === "win32" ? join(project, ".venv", "Scripts") : join(project, ".venv", "bin");
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  return { python: join(scripts, `python${suffix}`), pip: join(scripts, `pip${suffix}`) };
+}
+
+/** 설치 전에 알릴 것 — 무엇이 딸려 오는가(04a 0-2). */
+function incomingSummary(requested, changed) {
+  const direct = changed.filter((item) => item.direct);
+  const transitive = changed.filter((item) => !item.direct);
+  const scripts = changed.filter((item) => item.has_install_script).map((item) => `${item.name}@${item.version}`);
+  return {
+    direct: direct.map((item) => `${item.name}@${item.version}`),
+    transitive_count: transitive.length,
+    transitive: transitive.slice(0, 50).map((item) => `${item.name}@${item.version}`),
+    install_scripts: scripts,
+    summary: `직접 ${direct.length || 1}개(${requested.name}@${requested.version}) + 딸려 오는 패키지 ${transitive.length}개${scripts.length ? ` · 설치 스크립트가 있는 패키지 ${scripts.length}개(${scripts.slice(0, 3).join(", ")})` : ""}`
+  };
+}
+
+/**
+ * 결과 공통 처리. 차단·미완·사람 승인 대기면 설치하지 않고 영수증을 남긴다. 진행해도 되면 null 을 돌려준다.
+ */
+async function stopUnlessInstallable(context, decision) {
+  const { project, subject, scan, incoming, resolved, human, receiptName, kind } = context;
+  const reviewApproved = decision.status === "review_required" && Boolean(human.approveReview);
+  if (decision.status === "passed" || reviewApproved) return null;
+  const alternatives = decision.status === "blocked" ? await packageAlternatives(project, context, decision) : [];
+  const advisories = await packageAdvisories(project, context, decision);
+  const receipt = await writeReceipt(project, receiptName, {
+    kind, status: decision.status, reason: decision.reason, ...subject,
+    resolved, incoming, checker: scan.checker, report_sha256: scan.reportSha256,
+    gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria,
+    missing: decision.missing, checker_exit_conflict: decision.exit_conflict, alternatives, approvals: [],
+    ...(decision.status === "incomplete" && scan.stderr ? { stderr: scan.stderr } : {})
+  });
+  print({ status: decision.status, reason: decision.reason, ...subject, installed: false, incoming, gate_verdict: decision.gate?.verdict ?? null, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria, alternatives, advisories, receipt, next: packageNextStep(decision, "add") });
+  process.exitCode = PACKAGE_EXIT_BY_STATUS.add[decision.status];
+  return receipt;
+}
+
+/** 패키지 설치 직전·직후의 안내 — 배포형(EXE) 프로젝트, 설치 스크립트를 끈 패키지. 판정이 아니다. */
+async function packageAdvisories(project, context, decision) {
+  const advisories = [];
+  const distributable = await distributableKind(project, context.extraDeclared || []);
+  if (distributable) advisories.push(`안내: 배포형 프로그램(${distributable})을 만드는 프로젝트입니다. 배포 파일에 패키지가 통째로 들어가므로 패키지 하나하나가 배포물의 위험이 됩니다. 가능하면 패키지 없이 직접 구현하고 꼭 필요한 것만 넣으세요. 판단은 사용자가 합니다.`);
+  const scripts = context.incoming?.install_scripts || [];
+  if (scripts.length && decision.status !== "blocked") advisories.push(`안내: 설치 스크립트가 있는 패키지(${scripts.slice(0, 5).join(", ")})는 스크립트를 끈 채 설치합니다. 동작에 꼭 필요하면 사람이 내용을 확인한 뒤 --allow-scripts <이름> 으로 다시 실행하세요.`);
+  return advisories;
+}
+
+const DISTRIBUTABLE_NPM = Object.freeze(["electron", "electron-builder", "electron-forge", "@electron-forge/cli", "pkg", "@yao-pkg/pkg", "nexe", "@tauri-apps/cli", "@tauri-apps/api", "nw", "nw-builder"]);
+const DISTRIBUTABLE_PYPI = Object.freeze(["pyinstaller", "cx-freeze", "nuitka", "py2exe", "briefcase"]);
+
+/** 배포형(EXE) 프로젝트인가 — 안내를 띄우는 조건일 뿐 판정이 아니다(04a 0-2). */
+async function distributableKind(project, extraDeclared = []) {
+  const names = new Set(extraDeclared.map((item) => String(item).toLowerCase()));
+  try {
+    const manifest = await readJson(join(project, "package.json"));
+    for (const group of NPM_DECLARED_GROUPS) for (const name of Object.keys(manifest[group] || {})) names.add(name.toLowerCase());
+  } catch { /* package.json 이 없으면 npm 쪽 신호는 없다 */ }
+  for (const filename of ["requirements.txt", "requirements-dev.txt"]) {
+    const text = await readTextOrNull(join(project, filename));
+    for (const item of text ? parseRequirements(text) : []) if (item.normalized) names.add(item.normalized);
+  }
+  const pyproject = await readTextOrNull(join(project, "pyproject.toml"));
+  if (pyproject) for (const name of DISTRIBUTABLE_PYPI) if (new RegExp(`["']${name.replace("-", "[-_.]?")}`, "i").test(pyproject)) names.add(name);
+  const hit = [...DISTRIBUTABLE_NPM, ...DISTRIBUTABLE_PYPI].find((name) => names.has(name) || names.has(normalizePypiName(name)));
+  return hit || null;
+}
+
+/**
+ * 차단됐을 때의 대안 — 순서대로: ① 안전한 버전(체커 권고) ② 기관 대체 목록(package-policy.json alternatives) ③ 패키지 없이 직접 구현.
+ * 하네스는 고르지 않는다. AI 도구는 이 목록을 사용자에게 보여 주고 고르게 한다.
+ */
+async function packageAlternatives(project, context, decision) {
+  const alternatives = [];
+  const ecosystem = context.subject?.requested?.ecosystem || context.ecosystem;
+  for (const row of decision.block_reasons) {
+    const target = row?.recommended_version || row?.upgrade_plan?.target_version || null;
+    if (row?.package && target) alternatives.push({ order: 1, kind: "safe_version", package: row.package, from_version: row.version ?? null, to_version: target, note: `체커가 권고한 안전한 버전입니다: ${row.package} ${row.version ?? ""} → ${target}` });
+  }
+  let policy = null;
+  try { policy = await packagePolicy(project); } catch { policy = null; }
+  const table = policy?.alternatives?.[ecosystem] || {};
+  const blockedNames = new Set(decision.block_reasons.map((row) => String(row?.package || "").toLowerCase()).filter(Boolean));
+  if (context.subject?.requested?.name) blockedNames.add(context.subject.requested.name.toLowerCase());
+  for (const [name, entry] of Object.entries(table)) {
+    if (!blockedNames.has(name.toLowerCase())) continue;
+    const list = Array.isArray(entry) ? entry : Array.isArray(entry?.packages) ? entry.packages : [];
+    for (const candidate of list) alternatives.push({ order: 2, kind: "institution_alternative", package: name, alternative: String(candidate), note: `기관 대체 목록: ${name} 대신 ${candidate}${entry?.note ? ` — ${entry.note}` : ""}` });
+    const builtin = typeof entry?.builtin === "string" ? entry.builtin : null;
+    if (builtin) alternatives.push({ order: 3, kind: "builtin", package: name, note: `패키지 없이 직접 구현: ${builtin}` });
+  }
+  if (!alternatives.some((item) => item.order === 3)) {
+    alternatives.push({ order: 3, kind: "builtin", package: context.subject?.requested?.name ?? null, note: "패키지 없이 직접 구현: 표준 라이브러리(Node.js 내장 모듈·Python 표준 라이브러리)로 되는 일인지 먼저 확인하세요. 되면 그쪽이 가장 위험이 적습니다." });
+  }
+  return alternatives.sort((a, b) => a.order - b.order);
+}
+
+/** 커밋 훅이 대조하는 영수증 — 설치(installed)와 기준(baselined)만. */
+async function dependencyReceipts(project) {
+  const directory = join(project, "evidence");
+  let names = [];
+  try { names = (await readdir(directory)).filter((name) => /-(?:package-add|package-baseline)\.json$/.test(name)).sort(); } catch { names = []; }
+  const receipts = [];
+  for (const name of names) {
+    try {
+      const value = await readJson(join(directory, name));
+      if (["installed", "baselined"].includes(value?.status) && value?.dependency_state && typeof value.dependency_state === "object") receipts.push({ name, value });
+    } catch { /* 깨진 영수증은 근거가 아니다 */ }
+  }
+  return receipts;
+}
+
+async function finishInstalled(context, decision, install, files) {
+  const { project, subject, scan, incoming, resolved, human } = context;
+  const state = await dependencyState(project);
+  const receipt = await writeReceipt(project, "package-add", {
+    kind: "package_add", status: "installed", reason: decision.reason, ...subject,
+    resolved, incoming,
+    lock: files.lock, declared: files.declared,
+    dependency_state: state,
+    checker: scan.checker, report_sha256: scan.reportSha256,
+    gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria,
+    install, approvals: approvalsFrom(human)
+  });
+  const advisories = await packageAdvisories(project, context, decision);
+  print({ status: "installed", gate_status: decision.status, reason: decision.reason, ...subject, installed: true, incoming, conditional_criteria: decision.conditional_criteria, install, approvals: approvalsFrom(human), advisories, receipt, next: "설치를 마쳤습니다. 의존성 파일과 영수증(evidence/)을 함께 커밋하세요." });
+}
+
+async function addNpm(context) {
+  const { project, requested, pre, human, work, registries } = context;
+  const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  const stop = async (status, exitCode, reason, extra = {}) => {
+    const receipt = await writeReceipt(project, "package-add", { kind: "package_add", status, reason, ...context.subject, approvals: [], ...extra });
+    print({ status, reason, ...context.subject, installed: false, ...extra, receipt });
+    process.exitCode = exitCode;
+  };
+  if (!(await pathExists(npmCli))) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, "Node.js 에 포함된 npm 실행기를 찾을 수 없습니다.");
+  const resolveDir = join(work, "resolve");
+  await mkdir(resolveDir, { recursive: true });
+  const projectManifest = join(project, "package.json");
+  const projectLock = join(project, "package-lock.json");
+  const beforeManifestText = await readTextOrNull(projectManifest);
+  const beforeLockText = await readTextOrNull(projectLock);
+  let beforeLock = null;
+  if (beforeLockText !== null) {
+    try { beforeLock = JSON.parse(beforeLockText); } catch { return stop("incomplete", EXIT.CHECKER_INCOMPLETE, "프로젝트의 package-lock.json 을 읽을 수 없습니다."); }
+  }
+  if (beforeManifestText !== null) await writeFile(join(resolveDir, "package.json"), beforeManifestText, "utf8");
+  if (beforeLockText !== null) await writeFile(join(resolveDir, "package-lock.json"), beforeLockText, "utf8");
+  // 1 풀기 — node_modules 를 만들지 않고 잠금 파일만 갱신한다. 설치 스크립트는 돌지 않는다.
+  const npmEnv = { ...process.env, npm_config_ignore_scripts: "true", npm_config_audit: "false", npm_config_fund: "false" };
+  const resolveArgs = [npmCli, "install", `${requested.name}@${requested.version}`, "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", context.dev ? "--save-dev" : "--save-prod"];
+  const resolved = await run(process.execPath, resolveArgs, { cwd: resolveDir, env: npmEnv });
+  if (resolved.code !== 0) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, `의존성을 풀지 못했습니다(npm 종료코드 ${resolved.code}). 이름·버전·레지스트리 접속을 확인하세요.`, { stderr: String(resolved.stderr || "").slice(-2000) });
+  let afterLock;
+  try { afterLock = JSON.parse(await readFile(join(resolveDir, "package-lock.json"), "utf8")); } catch { return stop("incomplete", EXIT.CHECKER_INCOMPLETE, "풀린 package-lock.json 을 읽을 수 없습니다."); }
+  const entries = npmLockEntries(afterLock);
+  if (!entries) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, "package-lock.json 형식(lockfileVersion 2 이상)이 아닙니다.");
+  const directPath = `node_modules/${requested.name}`;
+  if (!entries.some((entry) => entry.path === directPath && entry.version === requested.version)) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, `풀린 잠금 파일에 ${requested.name}@${requested.version} 이 없습니다.`);
+  const changed = npmChangedEntries(beforeLock, afterLock).map((entry) => ({ ...entry, direct: entry.path === directPath }));
+  context.incoming = incomingSummary(requested, changed);
+  const sourceFailures = npmSourceFailures(entries, registries.npm);
+  if (sourceFailures.length) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, `검사할 수 없는 출처가 있습니다: ${sourceFailures.slice(0, 5).join(" / ")}`, { incoming: context.incoming, source_failures: sourceFailures });
+  // 2 전수 검사 — 잠금 전체를 체커에 넘긴다.
+  const scan = await scanPackageFolder(project, pre.lock, pre, resolveDir);
+  const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected: entries.map((entry) => ({ ecosystem: "npm", name: entry.name, version: entry.version })) });
+  const verdicts = new Map(decision.packages.map((item) => [`${item.name}@${item.version}`, item]));
+  context.scan = scan;
+  context.resolved = changed.map((entry) => {
+    const row = verdicts.get(`${entry.name}@${entry.version}`) || {};
+    return { name: entry.name, version: entry.version, integrity: entry.integrity, source: entry.resolved, direct: entry.direct, has_install_script: entry.has_install_script, verdict: row.verdict ?? null, vulnerability_count: row.vulnerability_count ?? 0, in_kev: row.in_kev ?? false };
+  });
+  if (await stopUnlessInstallable(context, decision)) return;
+  // npm ci 는 잠금 전체를 스크립트 없이 다시 깐다 — 스크립트를 가진 패키지는 이번에 새로 온 것만이 아니다.
+  const scriptPackages = new Set(entries.filter((entry) => entry.has_install_script).map((entry) => entry.name));
+  const unknownScripts = human.allowScripts.filter((name) => !scriptPackages.has(name));
+  if (unknownScripts.length) return stop("incomplete", EXIT.USAGE, `--allow-scripts 의 패키지가 이번에 설치 스크립트를 가진 패키지가 아닙니다: ${unknownScripts.join(", ")}`, { incoming: context.incoming });
+  // 3 설치 — 검사한 잠금 그대로(npm ci), 설치 스크립트는 끈다.
+  const backups = { "package.json": beforeManifestText, "package-lock.json": beforeLockText };
+  const newManifestText = await readFile(join(resolveDir, "package.json"), "utf8");
+  const newLockText = await readFile(join(resolveDir, "package-lock.json"), "utf8");
+  await writeFile(projectManifest, newManifestText, "utf8");
+  await writeFile(projectLock, newLockText, "utf8");
+  const ciArgs = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+  const ci = await run(process.execPath, [npmCli, ...ciArgs], { cwd: project, env: npmEnv });
+  const install = { command: `npm ${ciArgs.join(" ")}`, exit_code: ci.code, scripts_skipped: [...scriptPackages].filter((name) => !human.allowScripts.includes(name)), scripts_allowed: human.allowScripts };
+  if (ci.code !== 0) {
+    await restoreFiles(project, backups);
+    return stop("install_failed", EXIT.SYSTEM, `설치에 실패해 package.json·package-lock.json 을 설치 전 내용으로 되돌렸습니다(npm ci 종료코드 ${ci.code}).`, { incoming: context.incoming, install, stderr: String(ci.stderr || "").slice(-2000) });
+  }
+  if (human.allowScripts.length) {
+    const rebuild = await run(process.execPath, [npmCli, "rebuild", ...human.allowScripts, "--no-audit", "--no-fund"], { cwd: project, env: { ...npmEnv, npm_config_ignore_scripts: "false" } });
+    install.scripts_command = `npm rebuild ${human.allowScripts.join(" ")}`;
+    install.scripts_exit_code = rebuild.code;
+    if (rebuild.code !== 0) {
+      await restoreFiles(project, backups);
+      return stop("install_failed", EXIT.SYSTEM, `허용한 설치 스크립트 실행에 실패해 의존성 파일을 되돌렸습니다(종료코드 ${rebuild.code}). node_modules 는 npm ci 로 다시 맞추세요.`, { incoming: context.incoming, install });
+    }
+  }
+  return finishInstalled(context, decision, install, {
+    lock: { file: "package-lock.json", before_sha256: beforeLockText === null ? null : createHash("sha256").update(beforeLockText).digest("hex"), after_sha256: await fileSha256OrNull(projectLock) },
+    declared: { file: "package.json", before_sha256: beforeManifestText === null ? null : createHash("sha256").update(beforeManifestText).digest("hex"), after_sha256: await fileSha256OrNull(projectManifest) }
+  });
+}
+
+async function addPypi(context) {
+  const { project, requested, pre, human, work, registries } = context;
+  const stop = async (status, exitCode, reason, extra = {}) => {
+    const receipt = await writeReceipt(project, "package-add", { kind: "package_add", status, reason, ...context.subject, approvals: [], ...extra });
+    print({ status, reason, ...context.subject, installed: false, ...extra, receipt });
+    process.exitCode = exitCode;
+  };
+  // PC 전체의 Python 에는 설치하지 않는다 — 프로젝트 가상환경이 있을 때만.
+  const venv = projectVenv(project);
+  if (!(await pathExists(venv.python)) || !(await pathExists(venv.pip))) {
+    return stop("venv_required", EXIT.POLICY_OR_RUNTIME, "프로젝트 가상환경(.venv)이 없어 설치하지 않았습니다. PC 전체의 Python 에는 설치하지 않습니다. 프로젝트 폴더에서 `python -m venv .venv` 로 만든 뒤 다시 실행하세요.");
+  }
+  const requirementsPath = join(project, "requirements.txt");
+  const lockPath = join(project, "requirements.lock.txt");
+  const reportPath = join(work, "pip-report.json");
+  const pipEnv = { ...process.env, PIP_NO_INPUT: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1" };
+  // 1 풀기 — 휠만(--only-binary :all:). 소스 배포본은 메타데이터를 얻으려고 setup.py 를 실행한다.
+  const dryArgs = ["install", "--dry-run", "--ignore-installed", "--only-binary", ":all:", "--report", reportPath, "--no-input", "--disable-pip-version-check", `${requested.name}==${requested.version}`, ...((await pathExists(requirementsPath)) ? ["-r", requirementsPath] : [])];
+  const dry = await run(venv.pip, dryArgs, { cwd: project, env: pipEnv });
+  if (dry.code !== 0 || !(await pathExists(reportPath))) {
+    const stderr = String(dry.stderr || "");
+    const reason = /no such option: --report/i.test(stderr) ? "pip 가 --report 를 지원하지 않는 옛 판입니다(23.0 이상 필요). 가상환경의 pip 를 올린 뒤 다시 실행하세요."
+      : /only-binary|no matching distribution|could not find a version/i.test(stderr) ? "휠이 없어 자동 설치하지 않습니다(소스 배포본은 설치할 때 코드를 실행합니다). 다른 버전이나 대체 패키지를 검토하세요."
+        : `의존성을 풀지 못했습니다(pip 종료코드 ${dry.code}).`;
+    return stop("incomplete", EXIT.CHECKER_INCOMPLETE, reason, { stderr: stderr.slice(-2000) });
+  }
+  let report;
+  try { report = await readJson(reportPath); } catch { return stop("incomplete", EXIT.CHECKER_INCOMPLETE, "pip 보고서를 읽을 수 없습니다."); }
+  const { packages, failures } = pipReportPackages(report, registries.pypi);
+  if (failures.length) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, `검사할 수 없는 배포본이 있습니다: ${failures.slice(0, 5).join(" / ")}`, { source_failures: failures });
+  const target = normalizePypiName(requested.name);
+  if (!packages.some((item) => item.normalized === target && item.version === requested.version)) return stop("incomplete", EXIT.CHECKER_INCOMPLETE, `풀린 목록에 ${requested.name}==${requested.version} 이 없습니다.`);
+  const beforeLockText = await readTextOrNull(lockPath);
+  const previous = new Set(parseRequirements(beforeLockText || "").filter((item) => item.version).map((item) => `${item.normalized}@${item.version}`));
+  const changed = packages.filter((item) => !previous.has(`${item.normalized}@${item.version}`)).map((item) => ({ name: item.name, version: item.version, has_install_script: false, direct: item.normalized === target, sha256: item.sha256, source: item.url }));
+  context.incoming = incomingSummary(requested, changed);
+  const scanDir = join(work, "scan");
+  await mkdir(scanDir, { recursive: true });
+  const lockText = hashedRequirementsText(packages);
+  await writeFile(join(scanDir, "requirements.lock.txt"), lockText, "utf8");
+  const scan = await scanPackageFolder(project, pre.lock, pre, scanDir);
+  const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected: packages.map((item) => ({ ecosystem: "pypi", name: item.name, version: item.version })) });
+  const verdicts = new Map(decision.packages.map((item) => [`${normalizePypiName(item.name)}@${item.version}`, item]));
+  context.scan = scan;
+  context.resolved = changed.map((item) => {
+    const row = verdicts.get(`${normalizePypiName(item.name)}@${item.version}`) || {};
+    return { name: item.name, version: item.version, sha256: item.sha256, source: item.source, direct: item.direct, has_install_script: false, verdict: row.verdict ?? null, vulnerability_count: row.vulnerability_count ?? 0, in_kev: row.in_kev ?? false };
+  });
+  if (await stopUnlessInstallable(context, decision)) return;
+  if (human.allowScripts.length) return stop("incomplete", EXIT.USAGE, "휠 설치에는 설치 스크립트가 없습니다 — --allow-scripts 는 npm 에만 씁니다.");
+  // 3 설치 — 해시가 붙은 고정 목록 그대로, 의존성 다시 풀지 않음(--no-deps).
+  const pinnedPath = join(work, "requirements.lock.txt");
+  await writeFile(pinnedPath, lockText, "utf8");
+  const installArgs = ["install", "--require-hashes", "--only-binary", ":all:", "--no-deps", "--no-input", "--disable-pip-version-check", "-r", pinnedPath];
+  const installed = await run(venv.pip, installArgs, { cwd: project, env: pipEnv });
+  const install = { command: `pip ${installArgs.slice(0, -1).join(" ")} <검사한 고정 목록>`, exit_code: installed.code, scripts_skipped: [], scripts_allowed: [] };
+  const beforeRequirementsText = await readTextOrNull(requirementsPath);
+  const backups = { "requirements.txt": beforeRequirementsText, "requirements.lock.txt": beforeLockText };
+  if (installed.code !== 0) {
+    await restoreFiles(project, backups);
+    return stop("install_failed", EXIT.SYSTEM, `설치에 실패했습니다(pip 종료코드 ${installed.code}). 요구 파일은 바꾸지 않았습니다. 가상환경에 일부가 설치됐을 수 있으니 확인하세요.`, { incoming: context.incoming, install, stderr: String(installed.stderr || "").slice(-2000) });
+  }
+  try {
+    await writeFile(requirementsPath, upsertRequirement(beforeRequirementsText || "", requested.name, requested.version), "utf8");
+    await writeFile(lockPath, lockText, "utf8");
+  } catch (error) {
+    await restoreFiles(project, backups);
+    return stop("install_failed", EXIT.SYSTEM, `요구 파일을 쓰지 못해 되돌렸습니다: ${error.message}`, { install });
+  }
+  return finishInstalled(context, decision, install, {
+    lock: { file: "requirements.lock.txt", before_sha256: beforeLockText === null ? null : createHash("sha256").update(beforeLockText).digest("hex"), after_sha256: await fileSha256OrNull(lockPath) },
+    declared: { file: "requirements.txt", before_sha256: beforeRequirementsText === null ? null : createHash("sha256").update(beforeRequirementsText).digest("hex"), after_sha256: await fileSha256OrNull(requirementsPath) }
+  });
+}
+
+/**
+ * gg package add — 풀고(임시 폴더, 코드 실행 없음) → 전수 검사(체커 gate) → 잠근 대로만 설치(스크립트 끔) → 영수증.
+ * 통과면 AI 도구가 실행해도 설치된다. 검토 필요(42)·설치 스크립트 허용은 사람만(--approve-review·--allow-scripts — 훅이 AI 실행을 막는다).
+ * 차단(20)·미완(41)은 누구도 설치하지 못한다.
+ */
+async function packageAddCommand(options, project) {
+  const requested = requestedPackage(options);
+  const human = humanOnlyOptions(options);
+  const dev = Boolean(options.dev);
+  const subject = { requested: { ecosystem: requested.ecosystem, name: requested.name, version: requested.version, dev } };
+  const pre = await packagePreflight(project, "package-add", "package_add", subject, [requested]);
+  if (!pre) return;
+  const profile = getPolicyProfile(pre.lock.policy_profile || policyProfileForRuntime(pre.lock.runtime_profile));
+  const manager = requested.ecosystem === "npm" ? "npm" : "pip";
+  if (!profile?.package_manager?.includes(manager)) {
+    const reason = `이 프로젝트 트랙(${profile?.display_name || pre.lock.policy_profile})은 ${manager} 패키지를 허용하지 않습니다.`;
+    const receipt = await writeReceipt(project, "package-add", { kind: "package_add", status: "blocked", reason, ...subject, approvals: [] });
+    print({ status: "blocked", reason, ...subject, installed: false, receipt });
+    process.exitCode = EXIT.POLICY_OR_RUNTIME;
+    return;
+  }
+  const work = await mkdtemp(join(tmpdir(), "gg-package-add-"));
+  const context = { project, requested, human, dev, pre, work, subject, registries: await approvedRegistries(project), receiptName: "package-add", kind: "package_add", extraDeclared: [requested.name] };
+  try {
+    if (requested.ecosystem === "npm") await addNpm(context);
+    else await addPypi(context);
+  } finally {
+    await rm(work, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * gg package baseline — 영수증이 없는 기존 프로젝트의 지금 잠금 상태를 **전수 검사해서** 기준 영수증을 만든다.
+ * 설치하지 않는다. 기준 영수증도 체커 gate 를 거친다: 차단이면 만들지 않고(20), 조건부면 사람 승인(--approve-review)이 있어야 만든다(42).
+ */
+async function packageBaselineCommand(options, project) {
+  const human = humanOnlyOptions(options);
+  if (human.allowScripts.length) throw new Error("--allow-scripts 는 gg package add 에만 씁니다.");
+  const subject = { scope: "project_dependencies" };
+  const pre = await packagePreflight(project, "package-baseline", "package_baseline", subject, []);
+  if (!pre) return;
+  const state = await dependencyState(project);
+  if (!state.present) {
+    print({ status: "no_dependencies", reason: "선언되거나 잠긴 의존성이 없습니다. 기준 영수증이 필요하지 않습니다.", receipt: null });
+    return;
+  }
+  const registries = await approvedRegistries(project);
+  const work = await mkdtemp(join(tmpdir(), "gg-package-baseline-"));
+  try {
+    const expected = [];
+    const sourceFailures = [];
+    const copied = [];
+    for (const name of ["package.json", "package-lock.json", "pyproject.toml"]) {
+      const text = await readTextOrNull(join(project, name));
+      if (text === null) continue;
+      await writeFile(join(work, name), text, "utf8");
+      copied.push(name);
+    }
+    const lockText = await readTextOrNull(join(project, "package-lock.json"));
+    if (lockText !== null) {
+      let entries = null;
+      try { entries = npmLockEntries(JSON.parse(lockText)); } catch { entries = null; }
+      if (!entries) sourceFailures.push("package-lock.json 을 읽을 수 없습니다(lockfileVersion 2 이상 필요).");
+      else {
+        sourceFailures.push(...npmSourceFailures(entries, registries.npm));
+        expected.push(...entries.map((entry) => ({ ecosystem: "npm", name: entry.name, version: entry.version })));
+      }
+    }
+    const pypiFile = (await pathExists(join(project, "requirements.lock.txt"))) ? "requirements.lock.txt" : (await pathExists(join(project, "requirements.txt"))) ? "requirements.txt" : null;
+    if (pypiFile) {
+      const text = await readFile(join(project, pypiFile), "utf8");
+      await writeFile(join(work, pypiFile), text, "utf8");
+      copied.push(pypiFile);
+      for (const item of parseRequirements(text)) if (item.version) expected.push({ ecosystem: "pypi", name: item.name, version: item.version });
+    }
+    const stopBaseline = async (status, exitCode, reason, extra = {}) => {
+      const receipt = await writeReceipt(project, "package-baseline", { kind: "package_baseline", status, reason, ...subject, scanned_files: copied, approvals: [], ...extra });
+      print({ status, reason, ...subject, scanned_files: copied, ...extra, receipt });
+      process.exitCode = exitCode;
+    };
+    if (sourceFailures.length) return stopBaseline("incomplete", EXIT.CHECKER_INCOMPLETE, `검사할 수 없는 출처가 있습니다: ${sourceFailures.slice(0, 5).join(" / ")}`, { source_failures: sourceFailures });
+    const scan = await scanPackageFolder(project, pre.lock, pre, work);
+    const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected });
+    const common = { checker: scan.checker, report_sha256: scan.reportSha256, gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria, missing: decision.missing, packages_checked: expected.length };
+    if (decision.status === "blocked") {
+      const alternatives = await packageAlternatives(project, { subject: {}, ecosystem: "npm" }, decision);
+      return stopBaseline("blocked", EXIT.PACKAGE, decision.reason, { ...common, alternatives });
+    }
+    if (decision.status === "incomplete") return stopBaseline("incomplete", EXIT.CHECKER_INCOMPLETE, decision.reason, common);
+    if (decision.status === "review_required" && !human.approveReview) {
+      return stopBaseline("review_required", EXIT.CHECKER_REVIEW, `${decision.reason} — 기준 영수증은 사람이 사유를 확인한 뒤 --approve-review "<사유>" 로 만듭니다.`, common);
+    }
+    const receipt = await writeReceipt(project, "package-baseline", { kind: "package_baseline", status: "baselined", gate_status: decision.status, reason: decision.reason, ...subject, scanned_files: copied, dependency_state: state, ...common, approvals: approvalsFrom(human) });
+    print({ status: "baselined", gate_status: decision.status, reason: decision.reason, scanned_files: copied, packages_checked: expected.length, approvals: approvalsFrom(human), receipt, next: "기준 영수증을 만들었습니다. evidence/ 의 영수증을 의존성 파일과 함께 커밋하세요. 이후 의존성은 gg package add 로만 바꿉니다." });
+  } finally {
+    await rm(work, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function packageCommand(options) {
   const project = projectPath(options);
   const action = options._[0];
   if (action === "check") return packageCheckCommand(options, project);
-  throw new Error("지원하는 패키지 명령은 'gg package check' 입니다.");
+  if (action === "add") return packageAddCommand(options, project);
+  if (action === "baseline") return packageBaselineCommand(options, project);
+  throw new Error("지원하는 패키지 명령은 'gg package check|add|baseline' 입니다.");
 }
 
 async function bundleCommand(options) {
@@ -1238,6 +1713,7 @@ async function installHarnessFiles(project) {
   await cp(RELEASE_INTEGRITY_PATH, join(harnessDir, "lib", "release-integrity.mjs"));
   await cp(POLICY_ENGINE_PATH, join(harnessDir, "lib", "policy-engine.mjs"));
   await cp(CHECKER_EVIDENCE_PATH, join(harnessDir, "lib", "checker-evidence.mjs"));
+  await cp(DEPENDENCY_STATE_PATH, join(harnessDir, "lib", "dependency-state.mjs"));
   return harnessDir;
 }
 
@@ -1252,6 +1728,7 @@ async function harnessFileDigests(harnessDir) {
     release_integrity_sha256: await sha256(join(harnessDir, "lib", "release-integrity.mjs")),
     policy_engine_sha256: await sha256(join(harnessDir, "lib", "policy-engine.mjs")),
     checker_evidence_sha256: await sha256(join(harnessDir, "lib", "checker-evidence.mjs")),
+    dependency_state_sha256: await sha256(join(harnessDir, "lib", "dependency-state.mjs")),
     claude_hook_sha256: await sha256(join(harnessDir, "bin", "claude-pre-tool.mjs"))
   };
 }

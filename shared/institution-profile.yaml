@@ -50,6 +50,14 @@ security:
     dependency_audit: "default local intel check (checker >= 0.6.0) --include-installed"
     environment_grade: "E1 for local repeated use; E2 for CI or internal server"
   min_checker_version: "0.6.0"
+  # gg package add·baseline 이 받아들이는 패키지 출처(0.4.0). 잠금 파일의 resolved(npm)·pip 보고서의 주소(PyPI)가
+  # 이 접두로 시작하지 않으면 검사할 수 없는 입력으로 보고 설치하지 않는다(41). 기관 미러를 쓰면 여기에 더한다.
+  # 형식: 생태계 아래 `- "https://…/"` 줄. 읽지 못하면 공식 레지스트리만 쓴다.
+  approved_registries:
+    npm:
+      - "https://registry.npmjs.org/"
+    pypi:
+      - "https://files.pythonhosted.org/"
   # 체커에 강제로 넘길 환경변수. 허용 키는 GVSKB_* 와 PYTHONUTF8·PYTHONIOENCODING 뿐이다(PYTHONPATH 등은 거부 —
   # 공유받은 저장소의 프로파일로 임의 코드가 들어가는 길을 막는다). 들여쓴 블록 형식만 읽고 인라인 맵 `{ … }` 은
   # 오류로 알린다. 값은 작은따옴표면 글자 그대로, 큰따옴표면 JSON 규칙으로 이스케이프를 푼다.
