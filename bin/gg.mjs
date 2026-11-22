@@ -604,11 +604,7 @@ async function policyCheck(project, lock) {
   if ((lock.retired_adapters_pending_cleanup || []).includes("google-antigravity") && await pathExists(legacyPlugin)) {
     failures.push("Retired Google Antigravity plugin remains in this project. Remove or independently review it before verification can continue.");
   }
-  for (const tool of Object.keys(GUIDANCE_ADAPTERS)) {
-    if (!lock.tools?.includes(tool)) continue;
-    const adapter = GUIDANCE_ADAPTERS[tool];
-    if (!(await pathExists(join(project, adapter.target)))) failures.push(`Required ${tool} support guidance is missing. Reapply the approved harness.`);
-  }
+  // 0.4.0 — 도구 안내 파일이 없는 것은 막을 일이 아니다(policyAdvisories 가 알린다). CI 워크플로는 3겹 강제 지점이라 막는다.
   const needsPullRequestGate = (lock.tools || []).some((tool) => Object.hasOwn(GUIDANCE_ADAPTERS, tool));
   if (needsPullRequestGate && !(await pathExists(join(project, ".github", "workflows", "vibecode-harness.yml")))) {
     failures.push("Desktop and GitHub integrations require the VibeCode pull-request policy workflow.");
@@ -630,9 +626,6 @@ async function policyCheck(project, lock) {
   }
   if (lock.runtime_profile === "node_web") {
     for (const file of implementationFiles) if ([".ts", ".tsx"].includes(extname(file).toLowerCase())) failures.push(`Node.js 트랙에서 TypeScript 구현 파일을 발견했습니다: ${relative(project, file)}`);
-  }
-  if (lock.runtime_profile === "typescript_web" && implementationFiles.length && !implementationFiles.some((file) => [".ts", ".tsx"].includes(extname(file).toLowerCase()))) {
-    failures.push("TypeScript 트랙에는 .ts 또는 .tsx 구현 파일이 하나 이상 필요합니다.");
   }
   const packageJson = join(project, "package.json");
   if (await pathExists(packageJson)) {
@@ -669,6 +662,28 @@ async function policyCheck(project, lock) {
   return failures;
 }
 
+/**
+ * 0.4.0 — 막지 않고 알리는 정책 항목. 하네스가 반드시 막는 것은 넷뿐이다(04a 0-1):
+ * ① 승인 언어·런타임 밖 ② 체커 게이트가 차단한 패키지(설치 경로는 gg package add 하나) ③ 하네스 자체 변조
+ * ④ 커밋 전 검증 실행·영수증 대조. 그 밖의 "있어야 할 것이 없다"는 안내다.
+ */
+async function policyAdvisories(project, lock) {
+  const advisories = [];
+  for (const tool of Object.keys(GUIDANCE_ADAPTERS)) {
+    if (!lock.tools?.includes(tool)) continue;
+    if (!(await pathExists(join(project, GUIDANCE_ADAPTERS[tool].target)))) advisories.push(`안내: ${tool} 도구 안내 파일(${GUIDANCE_ADAPTERS[tool].target})이 없습니다. gg update 로 다시 깔 수 있습니다.`);
+  }
+  if (lock.runtime_profile === "typescript_web") {
+    const policyProfile = lock.policy_profile || policyProfileForRuntime(lock.runtime_profile);
+    const implementationFiles = (await listFiles(project)).filter((file) => hasAllowedImplementationSource(policyProfile, [file]));
+    if (implementationFiles.length && !implementationFiles.some((file) => [".ts", ".tsx"].includes(extname(file).toLowerCase()))) {
+      advisories.push("안내: TypeScript 트랙인데 .ts·.tsx 구현 파일이 없습니다. 트랙을 바꾸려면 gg migrate 를 쓰세요.");
+    }
+  }
+  return advisories;
+}
+
+/** 승인된 런타임이 이 PC 에 있는가 — 없는 것은 위반이 아니라 준비 부족이다(안내). 시험을 못 돌린 사실은 test 결과에 남는다. */
 async function runtimeCheck(lock) {
   const checks = [];
   // gg_standard 는 두 축을 모두 쓰므로 **양쪽 런타임이 다 있어야 한다.**
@@ -676,12 +691,12 @@ async function runtimeCheck(lock) {
   if (["gg_standard", "node_web", "typescript_web", "typescript_postgres", "typescript_supabase"].includes(lock.runtime_profile)) {
     const result = await run(process.execPath, ["--version"]);
     const major = Number((result.stdout.match(/v(\d+)/) || [])[1]);
-    if (!Number.isInteger(major) || major < 22) checks.push(`Node.js 22 이상이 필요합니다. 현재: ${result.stdout.trim() || "확인 불가"}`);
+    if (!Number.isInteger(major) || major < 22) checks.push(`안내: Node.js 22 이상이 필요합니다. 현재: ${result.stdout.trim() || "확인 불가"}`);
   }
   if (["gg_standard", "python_internal"].includes(lock.runtime_profile) && !(await pythonCommand())) {
     checks.push(lock.runtime_profile === "gg_standard"
-      ? "기관 표준 트랙은 PyPI 축을 포함하므로 승인된 Python 런타임이 필요합니다."
-      : "Python 트랙에는 승인된 Python 런타임이 필요합니다.");
+      ? "안내: 기관 표준 트랙은 PyPI 축을 포함하므로 승인된 Python 런타임이 필요합니다(없으면 PyPI 축 시험을 돌리지 못합니다)."
+      : "안내: Python 트랙에는 승인된 Python 런타임이 필요합니다(없으면 시험을 돌리지 못합니다).");
   }
   return checks;
 }
@@ -1875,37 +1890,53 @@ async function designAdvisories(project, lock) {
 async function buildCommand(options) {
   const project = projectPath(options);
   const lock = (await getLock(project)).value;
-  const failures = [...await policyCheck(project, lock), ...await runtimeCheck(lock)];
-  const advisories = await designAdvisories(project, lock);
+  const failures = await policyCheck(project, lock);
+  const advisories = [...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
   const receipt = await writeReceipt(project, "build-check", { kind: "build_check", status: failures.length ? "failed" : "passed", failures, advisories });
   print({ status: failures.length ? "blocked" : "ready", failures, advisories, receipt });
   if (failures.length) process.exitCode = EXIT.POLICY_OR_RUNTIME;
 }
 
+/** 시험 결과 중 '실패'가 아닌 것(실행 안 함·미구성·승인 안 된 명령)은 안내로 알린다(04a 0-1). 실패만 막는다(30). */
+function testFailed(test) {
+  return test.status === "failed" || (Array.isArray(test.axes) && test.axes.some((axis) => axis.status === "failed"));
+}
+
+function testAdvisories(test, lock) {
+  const out = [];
+  const pending = Array.isArray(test.axes) ? test.axes.filter((axis) => axis.status !== "passed" && axis.status !== "not_configured" && axis.status !== "failed") : [];
+  const describe = (status, reason) => {
+    if (status === "confirmation_required") return "안내: 시험을 실행하지 않았습니다. 시험은 프로젝트 코드를 실행하므로 내용을 확인한 뒤 --run-tests 로 명시해 실행하세요.";
+    if (status === "deferred") return "안내: 커밋 훅에서는 시험을 돌리지 않습니다. CI 또는 gg verify --run-tests 로 확인하세요.";
+    if (status === "skipped") return "안내: 사용자 요청으로 시험을 생략했습니다.";
+    if (status === "blocked") return `안내: 시험을 실행하지 않았습니다 — ${reason || "사유 미기재"}`;
+    return null;
+  };
+  if (pending.length) for (const axis of pending) { const line = describe(axis.status, axis.reason); if (line) out.push(`${line} (${axis.axis} 축)`); }
+  else { const line = describe(test.status, test.reason); if (line) out.push(line); }
+  if (lock.level !== "L1" && test.status === "not_configured") out.push("안내: 실행할 시험이 없습니다. 업무 흐름을 확인하는 시험을 더하면 고칠 때마다 같은 확인을 반복할 수 있습니다.");
+  return out;
+}
+
 async function verifyCommand(options) {
   const project = projectPath(options);
   const lock = (await getLock(project)).value;
+  // 하네스가 막는 것은 넷뿐이다(04a 0-1). 언어·런타임 위반과 하네스 변조는 policyCheck(10), 의존성 영수증은 20,
+  // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다.
   const policyFailures = await policyCheck(project, lock);
-  const runtimeFailures = await runtimeCheck(lock);
-  // 기획·설계는 안내다(0.4.0) — 차단 조건에 넣지 않고 모든 결과에 싣는다.
-  const advisories = await designAdvisories(project, lock);
-  if (policyFailures.length || runtimeFailures.length) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, advisories });
-    print({ status: "blocked", policy_failures: policyFailures, runtime_failures: runtimeFailures, advisories, receipt });
+  const advisories = [...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
+  if (policyFailures.length) {
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", policy_failures: policyFailures, advisories });
+    print({ status: "blocked", policy_failures: policyFailures, advisories, receipt });
     process.exitCode = EXIT.POLICY_OR_RUNTIME;
     return;
   }
   const test = lock.runtime_profile === "gg_standard"
     ? await runStandardTests(project, lock, options)
     : await runProjectTests(project, lock, options);
-  if (test.status === "failed" || test.status === "blocked" || test.status === "confirmation_required") {
+  advisories.push(...testAdvisories(test, lock));
+  if (testFailed(test)) {
     const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", test, advisories });
-    print({ status: "blocked", test, advisories, receipt });
-    process.exitCode = EXIT.TEST;
-    return;
-  }
-  if (lock.level !== "L1" && test.status === "not_configured") {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_not_configured", test, advisories });
     print({ status: "blocked", test, advisories, receipt });
     process.exitCode = EXIT.TEST;
     return;

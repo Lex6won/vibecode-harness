@@ -273,12 +273,13 @@ export async function main({ log = (line) => process.stdout.write(`${line}\n`) }
       const axis = (name) => (verdict?.test?.axes || []).find((item) => item.axis === name) || {};
       return { result, verdict, axis, node: await runCount(project, "runs-node.log"), pypi: await runCount(project, "runs-pypi.log") };
     }
-    const runtimeBlocked = (verdict) => (verdict?.runtime_failures || []).some((item) => /Python/.test(item));
+    // 0.4.0 — 런타임 부족은 차단이 아니라 안내다. Python 런타임 안내가 있으면 이 PC 에서는 그 축을 확인하지 못한 것이다.
+    const runtimeBlocked = (verdict) => (verdict?.advisories || []).some((item) => /Python 런타임/.test(item));
 
     // Node 전용: Python 인터프리터 자체가 없으면 gg_standard 의 runtimeCheck 가 막는다 — 그때는 미검증.
     const nodeRun = await verifyAxes(nodeOnly);
     if (runtimeBlocked(nodeRun.verdict)) {
-      report.unverified("테스트 축", "Node 전용: npm 축 1회 실행·통과", "Python 런타임이 없어 gg_standard runtimeCheck 에서 멈춤");
+      report.unverified("테스트 축", "Node 전용: npm 축 1회 실행·통과", "Python 런타임이 없어 PyPI 축을 확인하지 못함(안내)");
     } else {
       report.check("테스트 축", "Node 전용: npm 축 1회 실행·통과", nodeRun.axis("npm").status === "passed" && nodeRun.node === 1, `npm=${nodeRun.axis("npm").status} 실행횟수=${nodeRun.node}`);
       report.check("테스트 축", "Node 전용: PyPI 축은 not_configured 로 기록", nodeRun.axis("pypi").status === "not_configured" && nodeRun.pypi === 0, `pypi=${nodeRun.axis("pypi").status}`);

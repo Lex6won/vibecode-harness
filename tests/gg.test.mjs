@@ -397,23 +397,31 @@ test("verify does not let a skipped checker pass", async () => {
   });
 });
 
+// 0.4.0(04a 0-1) — 시험을 '실행하지 않은 것'은 차단(30)이 아니라 안내다. 같은 뜻의 단정: 명시 없이는 프로젝트 코드를
+// 실행하지 않고(confirmation_required), 그 사실이 출력에 보인다. 시험 '실패'만 30 이다(위 시험).
 test("verify requires an explicit decision before it executes project tests", async () => {
   await withProject(makeProject, async (project) => {
     const result = await runGg(project, ["verify", "--skip-checker"]);
-    assert.equal(result.code, 30, result.stdout + result.stderr);
-    assert.match(result.stdout, /테스트 실행은 프로젝트 코드를 실행합니다/);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.test.status, "confirmation_required");
+    assert.match(out.test.reason, /테스트 실행은 프로젝트 코드를 실행합니다/);
+    assert.ok(out.advisories.some((line) => /--run-tests 로 명시/.test(line)), JSON.stringify(out.advisories));
   });
 });
 
-test("verify blocks test skipping above L1", async () => {
+test("verify reports (does not block) test skipping above L1", async () => {
   await withProject(() => makeProject({ level: "L2" }), async (project) => {
     const start = await runGg(project, ["start", "--brief", "민원 안내 화면을 만듭니다."]);
     assert.equal(start.code, 0, start.stdout + start.stderr);
     const design = await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"]);
     assert.equal(design.code, 0, design.stdout + design.stderr);
+    // 0.4.0 — L2 에서 --no-tests 는 받아들이지 않지만(시험 상태 blocked) verify 를 막지는 않고 안내한다.
     const result = await runGg(project, ["verify", "--no-tests", "--skip-checker"]);
-    assert.equal(result.code, 30, result.stdout + result.stderr);
-    assert.match(result.stdout, /L2 이상에서는 --no-tests/);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.test.status, "blocked");
+    assert.ok(out.advisories.some((line) => /L2 이상에서는 --no-tests/.test(line)), JSON.stringify(out.advisories));
   });
 });
 
