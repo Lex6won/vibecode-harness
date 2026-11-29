@@ -40,8 +40,8 @@ const BLOCKED_EXTENSIONS = Object.freeze([".go", ".java", ".cs", ".rb", ".php", 
  * 말하지 않기 위해서다. 모든 도구의 공통 최종 강제 지점은 Git/PR/CI 다.
  */
 const ENFORCEMENT_POINTS = Object.freeze([
-  { tool: "codex", point: "프로젝트 지침(AGENTS.md) + Git 훅 + gg verify", before_file_creation: "아니오" },
-  { tool: "claude-code", point: "작업 전 훅(PreToolUse) — 파일 생성 전 차단", before_file_creation: "예" },
+  { tool: "codex", point: "주 도구 — 프로젝트 지침(AGENTS.md) + Git 훅(gg verify --hook) + CI", before_file_creation: "아니오" },
+  { tool: "claude-code", point: "주 도구 — 작업 전 훅(PreToolUse) + Git 훅 + CI", before_file_creation: "예" },
   { tool: "claude-desktop", point: "프로젝트 안내 + Git 훅/CI", before_file_creation: "아니오" },
   { tool: "chatgpt-codex-desktop", point: "프로젝트 안내 + Git 훅/CI", before_file_creation: "아니오" },
   { tool: "lovable-github", point: "VIBECODE-LOVABLE.md 안내 + GitHub PR/CI 워크플로(유일한 강제 지점)", before_file_creation: "아니오" }
@@ -273,12 +273,13 @@ export async function main({ log = (line) => process.stdout.write(`${line}\n`) }
       const axis = (name) => (verdict?.test?.axes || []).find((item) => item.axis === name) || {};
       return { result, verdict, axis, node: await runCount(project, "runs-node.log"), pypi: await runCount(project, "runs-pypi.log") };
     }
-    const runtimeBlocked = (verdict) => (verdict?.runtime_failures || []).some((item) => /Python/.test(item));
+    // 0.4.0 — 런타임 부족은 차단이 아니라 안내다. Python 런타임 안내가 있으면 이 PC 에서는 그 축을 확인하지 못한 것이다.
+    const runtimeBlocked = (verdict) => (verdict?.advisories || []).some((item) => /Python 런타임/.test(item));
 
     // Node 전용: Python 인터프리터 자체가 없으면 gg_standard 의 runtimeCheck 가 막는다 — 그때는 미검증.
     const nodeRun = await verifyAxes(nodeOnly);
     if (runtimeBlocked(nodeRun.verdict)) {
-      report.unverified("테스트 축", "Node 전용: npm 축 1회 실행·통과", "Python 런타임이 없어 gg_standard runtimeCheck 에서 멈춤");
+      report.unverified("테스트 축", "Node 전용: npm 축 1회 실행·통과", "Python 런타임이 없어 PyPI 축을 확인하지 못함(안내)");
     } else {
       report.check("테스트 축", "Node 전용: npm 축 1회 실행·통과", nodeRun.axis("npm").status === "passed" && nodeRun.node === 1, `npm=${nodeRun.axis("npm").status} 실행횟수=${nodeRun.node}`);
       report.check("테스트 축", "Node 전용: PyPI 축은 not_configured 로 기록", nodeRun.axis("pypi").status === "not_configured" && nodeRun.pypi === 0, `pypi=${nodeRun.axis("pypi").status}`);
@@ -308,6 +309,7 @@ export async function main({ log = (line) => process.stdout.write(`${line}\n`) }
     for (const command of directInstalls) report.check("패키지 정책(엔진)", `직접 설치 차단: ${command}`, isDirectPackageInstall(command), "");
     const approvedWrappers = [
       "gg package check --ecosystem npm --name left-pad --version 1.3.0",
+      "gg package add --ecosystem npm --name left-pad --version 1.3.0",
       "node .vibecode-harness/bin/gg.mjs package check --ecosystem pypi --name requests --version 2.32.0",
       "npm test",
       "python -m pytest -q"
@@ -321,6 +323,10 @@ export async function main({ log = (line) => process.stdout.write(`${line}\n`) }
     report.check("패키지 정책(훅)", "Bash 'npm install left-pad' → exit 2 로 차단", hookNpm.code === 2, hookNpm.stderr.trim().split("\n")[0] || "");
     const hookWrapper = await callClaudeHook(mixed, { command: "gg package check --ecosystem npm --name left-pad --version 1.3.0" }, env);
     report.check("패키지 정책(훅)", "Bash 'gg package check …' → 통과(exit 0)", hookWrapper.code === 0, hookWrapper.stderr.trim());
+    const hookAdd = await callClaudeHook(mixed, { command: "gg package add --ecosystem npm --name left-pad --version 1.3.0" }, env);
+    report.check("패키지 정책(훅)", "Bash 'gg package add …' → 통과(exit 0) — 승인 설치 경로", hookAdd.code === 0, hookAdd.stderr.trim());
+    const hookHuman = await callClaudeHook(mixed, { command: "gg package add --ecosystem npm --name left-pad --version 1.3.0 --approve-review x" }, env);
+    report.check("패키지 정책(훅)", "Bash 'gg package add … --approve-review' → exit 2 로 차단(사람 전용)", hookHuman.code === 2, hookHuman.stderr.trim().split("\n")[0] || "");
 
     // ------------------------------------------------------------------
     // 7. 안티그래비티 부재 — gg init --tools all 이 만든 것 전부

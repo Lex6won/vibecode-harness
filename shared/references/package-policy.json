@@ -1,12 +1,17 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "denied": {
     "npm": ["@supabase/supabase-js", "supabase-js", "firebase", "firebase-admin", "puppeteer", "playwright"],
     "pypi": ["pyexecjs", "execjs"]
   },
   "restricted": {
-    "npm": ["axios", "node-fetch", "undici"],
-    "pypi": ["requests", "httpx", "beautifulsoup4"]
+    "npm": [],
+    "pypi": []
   },
-  "rule": "This is a local scope policy. gvskb check-package remains the vulnerability and registry evidence source."
+  "alternatives": {
+    "npm": {},
+    "pypi": {}
+  },
+  "rule": "denied is an institutional block applied before the checker (not a verdict). Package verdicts come only from the checker gate (gg package check/add/baseline). restricted is retired since 0.4.0 and kept empty only for format compatibility: a local 'review' list would be a second judgment beside the checker.",
+  "alternatives_rule": "Institution-managed replacement list shown when the checker blocks a package. Shape: { \"<blocked package>\": { \"packages\": [\"<replacement>\"], \"builtin\": \"<how to do it with the standard library>\", \"note\": \"<short reason>\" } }. Empty means gg shows only the checker's safe version and the generic 'implement without a package' option. The user chooses; the harness never picks."
 }

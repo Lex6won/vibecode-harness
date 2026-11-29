@@ -7,10 +7,22 @@ harness:
   trust_policy: "shared/policies/trust-and-integrity.yaml"
 
 tool_support:
-  primary: codex
-  compatible:
+  # 0.4.0 — 주 도구는 Claude Code 와 Codex 둘 다다. 한쪽에만 있는 강제 수단에 기대지 않는다.
+  primary:
     - claude-code
+    - codex
+  baseline_enforcement: "두 도구에 똑같이 걸리는 커밋 훅(gg verify --hook)과 CI 가 기준선이다. Claude Code 의 실행 전 훅(PreToolUse)은 그 위에 얹는 더 이른 차단이다."
   rule: "도구별 어댑터는 공통 정책을 축약·번역할 수 있으나 정책을 변경할 수 없다."
+
+harness_role:
+  summary: "막고, 넘기고, 남긴다. 판정하지 않는다(판정은 체커). 그 밖은 알려 주고 사용자가 고르게 돕는다."
+  must_block:
+    - "① 승인 언어·런타임(Python·JavaScript·TypeScript) 밖의 소스·런타임"
+    - "② 체커 게이트가 차단한 패키지 — 설치 경로는 gg package add 하나"
+    - "③ 하네스 자체(훅·정책·lock·영수증)를 고치거나 끄는 일"
+    - "④ 커밋 전 검증 실행과 의존성-영수증 대조"
+  layers: [pre_tool_hook, commit_hook, ci_and_portal]
+  support_only: "패키지 대안 제시(alternatives[]) · 딸려 오는 것 알림 · 배포형(EXE) 안내 · 기획·설계·화면 시안 안내(advisories[]). 사용자 대신 고르지 않는다."
 
 implementation_policy:
   allowed_languages:
@@ -25,7 +37,7 @@ implementation_policy:
     - csharp
     - rust
   runtime_rule: "프로젝트의 허용 런타임 버전은 institution-profile.yaml과 harness.lock에 고정한다."
-  package_rule: "새 PyPI·npm 패키지와 버전 변경은 체커 패키지 게이트를 먼저 통과한다."
+  package_rule: "새 PyPI·npm 패키지와 버전 변경은 gg package add 로만 한다 — 임시 폴더에서 풀고, 잠금 전체를 체커 게이트로 검사하고, 통과한 잠금 그대로 설치 스크립트를 끈 채 설치하고, 영수증을 남긴다. 직접 설치는 막는다."
 
 operating_model:
   visible_commands:
@@ -33,6 +45,9 @@ operating_model:
     - gg start
     - gg design
     - gg build
+    - gg package check
+    - gg package add
+    - gg package baseline
     - gg verify
     - gg release
   internal_roles:
@@ -44,9 +59,12 @@ operating_model:
   rule: "L1에서는 한 오케스트레이터가 역할을 순서대로 수행하고, L2 이상에서만 verifier와 release를 분리한다."
 
 control_levels:
+  # 기획·설계(화면 시안 확인 등)는 안내다(0.4.0). 어느 수준에서도 검증의 차단 조건이 아니며,
+  # gg verify·gg build 는 빠진 기획·설계 기록을 advisories 로 알리기만 한다.
+  advisory_everywhere: [screen_review, feature_brief, data_and_admin_decision]
   guided:
     purpose: "L0/L1 아이디어·시제품의 안내 중심 운영"
-    required: [project_instructions, screen_review, quick_check_when_risky]
+    required: [project_instructions, quick_check_when_risky]
   enforced:
     purpose: "L2 내부도구의 로컬·Git 검증 운영"
     required: [harness_lock, gg_verify, git_hooks, package_gate, scenario_test, standard_scan]
@@ -57,9 +75,11 @@ control_levels:
 evidence:
   required_for_completion:
     - runnable_service_or_openable_prototype
-    - approved_screen_design
     - scenario_test_result
     - checker_result
     - harness_verify_result
+  advisory_for_completion:
+    # 안내 — 없어도 완료를 막지 않는다. gg verify 출력의 advisories 에 실린다.
+    - approved_screen_design
   storage_rule: "프로젝트 증적은 소스와 분리된 evidence/ 또는 _workspace/에 저장한다. 실제 개인정보·비밀값·원본 소스·보고서 본문은 기록하지 않는다."
   redaction_rule: "gg verify는 증적 파일의 일반적인 비밀값·개인정보 패턴을 검사하고, 발견 시 증적을 저장·릴리스하지 않는다."

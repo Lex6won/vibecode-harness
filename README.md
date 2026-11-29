@@ -13,13 +13,48 @@
 ## 이 도구가 하는 일
 
 1. **시작** — 만들 업무를 개인정보 없이 정리하고, AI 코딩 도구가 읽을 프로젝트 지침을 만듭니다.
-2. **설계** — 화면, 기능, DB, 관리자 화면, 외부 API가 필요한지 먼저 확인하게 합니다.
+2. **설계(안내)** — 화면, 기능, DB, 관리자 화면, 외부 API가 필요한지 먼저 확인하도록 안내합니다. 막지는 않습니다.
 3. **집행** — 개발 언어를 **Python, JavaScript, TypeScript**로 제한하고, 허용되지 않은 언어·런타임·정책 변경을 막습니다.
-4. **패키지 확인** — 새 npm·PyPI 패키지를 쓰기 전에 `vibecode-checker`로 이름과 버전을 확인하게 합니다.
-5. **검증** — 구현 뒤 테스트와 `vibecode-checker` 코드·의존성 점검을 함께 실행합니다.
-6. **증적** — 기획, 설계, 테스트, 보안 점검 결과를 프로젝트의 `evidence/` 폴더에 남깁니다.
+4. **승인 설치** — 새 npm·PyPI 패키지는 `gg package add` 로만 설치합니다. 임시 폴더에서 딸려 오는 것까지 풀고, `vibecode-checker` 가 전부 검사해 차단이 아닐 때만 검사한 그대로(설치 스크립트 끔) 설치합니다.
+5. **검증** — 커밋 전 `gg verify` 가 언어·하네스 무결성·의존성과 설치 영수증의 일치를 확인하고, 테스트를 실행합니다.
+6. **증적** — 설치·검증·체커 결과를 프로젝트의 `evidence/` 폴더에 영수증으로 남깁니다.
 
-하네스는 보안 승인 도구가 아닙니다. 보안 위험을 직접 판정하는 주체도 아닙니다. 하네스는 개발 현장에서 정해진 순서와 기준을 **집행**하고, 체커가 만든 사실 기반 결과와 사람이 검토할 증적을 연결합니다.
+하네스는 보안 승인 도구가 아닙니다. 보안 위험을 직접 판정하는 주체도 아닙니다(판정은 체커가 합니다). 하네스는 **막고, 넘기고, 남깁니다** — 정해진 네 가지는 막고, 판정은 체커에 넘기고, 결과를 영수증으로 남깁니다. 그 밖의 것은 알려 주고 사용자가 고르게 돕습니다.
+
+## 하네스가 반드시 막는 것 — 네 가지뿐
+
+| | 무엇 | 누가 판단하나 |
+|---|---|---|
+| ① | 승인 언어(Python·JavaScript·TypeScript) 밖의 소스·런타임 | 하네스(기관 정책) |
+| ② | 체커 게이트가 **차단**으로 판정한 패키지(악성·레지스트리에 없는 이름·실제 악용 중·치명). 설치 경로는 `gg package add` 하나입니다 | 체커 |
+| ③ | 하네스 자체(훅·정책·lock·영수증)를 고치거나 끄는 일 | 하네스 |
+| ④ | 커밋 전 검증 실행 — 검증을 돌렸는지, 의존성이 설치 영수증과 맞는지 | 하네스(실행) · 체커(판정) |
+
+이 넷 말고 `gg verify` 가 차단으로 돌려주는 것은 테스트 **실패**뿐입니다(품질 확인 — 유지 여부는 사용자 결정 대기). 기획·설계 기록, 화면 시안 확인, 테스트 미구성·미실행은 출력의 `advisories[]` 로 알리기만 합니다.
+
+### 세 겹으로 겁니다
+
+| 겹 | 어디서 | 누구에게 |
+|---|---|---|
+| 1 실행 전 | AI 도구의 실행 전 훅 | Claude Code(PreToolUse). Codex 는 이 판에서 붙이지 않았습니다(아래 참고) |
+| 2 커밋 때 | `.githooks/pre-commit` → `gg verify --hook` | 도구와 사람 모두 |
+| 3 서버 | CI(`templates/vibecode-harness-ci.yml`)의 같은 `gg verify`, 포털의 체커 재점검 | 커밋 훅을 끈(`--no-verify`) 경우까지 |
+
+**한계를 숨기지 않습니다.** 사람이 자기 터미널에서 `pip install`·`npm install` 을 직접 치는 것은 PC 안에서는 막을 수 없습니다. AI 도구의 실행 전 훅은 AI 도구가 실행하는 명령만 봅니다. 그렇게 바뀐 의존성은 2겹(커밋 훅의 영수증 대조)과 3겹(CI·포털)에서 걸립니다. 커밋 훅도 `--no-verify` 로 건너뛸 수 있으므로 3겹(CI·포털)이 마지막 강제 지점입니다.
+
+네 가지 × 세 겹의 칸마다 실제 우회 시도(래퍼 `bash -c`·`sudo`·`FOO=1`·`cmd /c`·`powershell -Command`, `python -m pip`, npm 스크립트에 숨긴 설치, 영수증 직접 쓰기, 잠금 손으로 고치기, 훅 설정 고치기, `core.hooksPath` 바꾸기, `--no-verify` 커밋)를 `tests/escape-matrix.test.mjs` 가 시험으로 고정합니다. 막지 못하는 칸은 그 시험 안에 이유와 "어느 겹이 받는가"를 적어 두었습니다.
+
+### 그 밖은 돕습니다 — 알려 주고 고르게 합니다
+
+| 상황 | 하네스가 하는 일 |
+|---|---|
+| 패키지가 차단됐다 | 설치하지 않고 대안을 순서대로 보여 줍니다(`alternatives[]`): ① 체커가 권고한 안전한 버전 ② 기관 대체 목록(`package-policy.json` 의 `alternatives`, 기관이 채움) ③ 패키지 없이 직접 구현(표준 라이브러리). 고르는 것은 사용자입니다 |
+| 패키지가 조건부다 | 무엇이 왜 걸렸는지와 권고 버전을 알리고, 사람이 사유를 적어 승인하면 설치합니다 |
+| 패키지를 더하려 한다 | 설치 전에 딸려 오는 것(직접 1개 + 전이 n개, 설치 스크립트가 있는 패키지)을 알립니다(`incoming`) |
+| 배포형(EXE) 프로그램 — 일렉트론·pkg·nexe·tauri·pyinstaller 등 | 배포 파일에 패키지가 통째로 들어가므로 가능하면 패키지 없이 직접 구현하라고 안내합니다(`advisories[]`). 판단은 사용자가 합니다 |
+| 기획·설계·화면 시안 | `gg start`·`gg design` 으로 도울 수 있고, 안 써도 막지 않습니다 |
+
+Codex 의 실행 전 훅: Codex 는 공식 문서에 PreToolUse 훅을 제공하지만 "완전한 강제 경계가 아니라 유용한 보호 장치로 다루라(Treat tool hooks as a useful guardrail, not a complete enforcement boundary)"고 적고 있고, 실패 시 동작과 파일 수정(apply_patch) 입력 형식이 문서에 정해져 있지 않아 이 판에서는 붙이지 않았습니다. Codex 에는 2겹·3겹이 똑같이 걸립니다.
 
 ## 왜 필요한가
 
@@ -124,11 +159,12 @@ $gg = "$env:LOCALAPPDATA\Gyeonggi\VibeCodeHarness\github-pilot\gg.cmd"
 # 1) 만들 업무를 개인정보 없이 짧게 설명합니다.
 & $gg start --project C:\work\my-service --brief "민원 처리 현황을 확인하는 내부 웹 도구"
 
-# 2) 화면, DB, 관리자 기능이 필요한지 결정합니다.
+# 2) 화면, DB, 관리자 기능이 필요한지 정리합니다(안내 — 건너뛰어도 막지 않습니다).
 & $gg design --project C:\work\my-service --database no --admin no --external-api no --confirm
 
-# 3) 새 패키지를 쓰기 전에 확인합니다.
+# 3) 새 패키지는 승인 설치로만 넣습니다(판정만 보려면 package check).
 & $gg package check --project C:\work\my-service --ecosystem npm --name example-package --version 1.2.3
+& $gg package add --project C:\work\my-service --ecosystem npm --name example-package --version 1.2.3
 
 # 4) 구현한 뒤 정책과 실행 환경을 확인합니다.
 & $gg build --project C:\work\my-service
@@ -156,8 +192,8 @@ $gg = "$env:LOCALAPPDATA\Gyeonggi\VibeCodeHarness\github-pilot\gg.cmd"
 
 | 도구 | 하네스 적용 방식 |
 |---|---|
-| Codex | 프로젝트의 `AGENTS.md`와 `.codex/vibecode-harness.md`를 적용합니다. |
-| Claude Code | 프로젝트의 `CLAUDE.md`와 작업 전 Hook을 적용합니다. 승인되지 않은 언어 파일 생성, 직접 패키지 설치 등은 Hook이 막습니다. |
+| Codex (주 도구) | 프로젝트의 `AGENTS.md`와 `.codex/vibecode-harness.md`를 적용합니다. 강제 지점은 커밋 훅과 CI 입니다. |
+| Claude Code (주 도구) | 프로젝트의 `CLAUDE.md`와 작업 전 Hook을 적용합니다. 승인되지 않은 언어 파일 생성, 직접 패키지 설치, 하네스 보호 파일·영수증 직접 쓰기, 사람 전용 플래그(`--approve-review`·`--allow-scripts`)는 Hook이 막습니다. 커밋 훅과 CI 도 똑같이 걸립니다. |
 | Claude Desktop | 프로젝트 정책 안내를 적용하고 Git 게이트에서 언어·런타임을 강제합니다. 일반 파일 작업을 가로채는 훅을 보장하지 않습니다. |
 | ChatGPT/Codex Desktop | 로컬 체크아웃의 `AGENTS.md`와 프로젝트 정책, Git 게이트를 사용합니다. 로그인 정보·토큰은 읽지 않습니다. |
 | Lovable + GitHub | JavaScript·TypeScript·PostgreSQL 공통 프로필과 전용 동기화 브랜치·GitHub PR 게이트를 적용합니다. Supabase는 PostgreSQL 기반의 선택 가능한 연동이며, Lovable 내부 지침은 안내이고 PR 게이트가 강제 지점입니다. |
@@ -166,15 +202,40 @@ Git 저장소이고 기존 Hook 설정과 충돌하지 않는 경우에는 커�
 
 ## 패키지와 보안 점검
 
-새 npm 또는 PyPI 패키지를 사용하기 전에는 `gg package check`로 이름과 정확한 버전을 확인합니다. 이 명령은 패키지를 설치하지 않습니다.
+### 승인 설치 `gg package add`
+
+```powershell
+& $gg package add --project C:\work\my-service --ecosystem npm --name example-package --version 1.2.3 [--dev]
+```
+
+1. **풀기** — 프로젝트를 건드리지 않고 임시 폴더에서 잠금 파일만 만듭니다(npm `--package-lock-only --ignore-scripts`, PyPI `pip --dry-run --only-binary :all: --report`). 코드를 실행하지 않습니다. 이때 **무엇이 딸려 오는지**(직접 1개 + 전이 n개, 설치 스크립트가 있는 패키지)를 알려 줍니다.
+2. **전수 검사** — 풀린 잠금 전체를 체커로 검사합니다(`gvskb scan <임시 폴더> --deps local --fail-on never`). 판정은 체커의 배포 게이트(`gate`)를 그대로 옮겨 적습니다.
+
+   | 체커 판정 | 결과 | 종료코드 |
+   |---|---|---|
+   | 차단(의존성 사유) | 설치하지 않음 — 누구도 예외 없음 | 20 |
+   | 판정 불가·검사 범위 결손·확인 못 한 패키지·승인 레지스트리 밖 출처·휠 없음 | 설치하지 않음 | 41 |
+   | 조건부(취약점은 있으나 차단 기준은 아님) | 설치하지 않음. 사람이 사유를 적어 `--approve-review "<사유>"` 를 붙이면 설치 | 42 |
+   | 승인 | 설치 | 0 |
+
+3. **설치** — 검사한 잠금 **그대로**만 설치합니다(npm `ci --ignore-scripts`, PyPI `--require-hashes --no-deps`). 설치 스크립트는 끕니다. 필요하면 사람이 `--allow-scripts <이름>` 으로 허용합니다. 실패하면 의존성 파일을 설치 전 내용으로 되돌립니다(70).
+4. **영수증** — `evidence/<시각>-package-add.json` 에 요청·풀린 목록(해시·출처·판정)·잠금 해시·체커 판·설치 명령·사람 승인을 남깁니다. 사용자 이름·메일·PC 이름은 넣지 않습니다.
+
+- PyPI 는 프로젝트 가상환경(`.venv`)이 있을 때만 설치합니다. PC 전체의 Python 에는 설치하지 않습니다.
+- `gg package check` 는 같은 판정을 설치 없이 보여 줍니다(조건부·승인 0, 차단 20, 판정 불가 41).
+- 영수증이 없는 기존 프로젝트는 `gg package baseline` 으로 지금의 잠금 상태를 전수 검사해 기준 영수증을 만듭니다(차단이면 만들지 않고, 조건부는 사람 승인이 필요합니다). 그 뒤 커밋 훅은 의존성 파일이 마지막 영수증과 다르면 막습니다(20). 패키지를 **지우기만** 한 변경은 통과합니다.
+- 알려진 제약: 체커 0.6.7 은 PyPI 고정 목록만 든 폴더에서 패키지가 깨끗해도 "검사된 파일 0개"로 판정 불가를 냅니다. 그래서 지금은 PyPI 패키지가 깨끗하면 41(설치 안 함)로 끝납니다 — 체커 쪽 수정 또는 사용자 결정이 필요합니다.
+
+### `gg verify`
 
 `gg verify --run-tests`는 다음을 순서대로 확인합니다.
 
-1. 허용 언어, 런타임, 정책 파일, 설계 확인 기록
-2. 프로젝트의 테스트 명령
-3. (`--local-checker` 를 붙인 경우) `vibecode-checker` 0.6.0 이상의 코드·패키지 점검 — 패키지 점검은 체커 기본(이 PC 의 위협정보와 대조, 네트워크 없음)
+1. 허용 언어, 런타임 위반, 하네스 정책 파일·훅 등록의 무결성(막음, 10)
+2. 의존성 파일과 설치 영수증의 일치(막음, 20)
+3. 프로젝트의 테스트 명령(실패하면 막음, 30)
+4. (`--local-checker` 를 붙인 경우) `vibecode-checker` 0.6.0 이상의 코드·패키지 점검 — 패키지 점검은 체커 기본(이 PC 의 위협정보와 대조, 네트워크 없음)
 
-L2와 L3에서는 테스트를 생략할 수 없습니다. 체커가 없거나 0.6.0 보다 오래됐거나 검사 범위·의존성 점검이 불완전하면 성공으로 처리하지 않고 `incomplete`로 표시합니다. 체커 판정은 다음과 같이 옮겨 적습니다 — 차단(`blocked`)은 검증 중단, 판정 불가(`undetermined`, 예: 위협정보가 없어 패키지를 보지 못함)는 `incomplete`(차단이 아니라 '검사 못 함'), 승인·조건부는 `review_required`. 자세한 표는 `shared/policies/checker-contract.yaml` 에 있습니다.
+출력 맨 위의 `harness_versions` 는 실행 중인 하네스 판, lock 을 만든 판, (번들이면) 승인 번들 판입니다. 둘이 다르면 `gg update` 를 안내합니다. 기획·설계 기록, 화면 시안 확인, 테스트 미구성·미실행, 승인 런타임이 PC 에 없는 것은 `advisories[]` 로 알립니다. 체커가 없거나 0.6.0 보다 오래됐거나 검사 범위·의존성 점검이 불완전하면 성공으로 처리하지 않고 `incomplete`로 표시합니다. 체커 판정은 다음과 같이 옮겨 적습니다 — 차단(`blocked`)은 검증 중단, 판정 불가(`undetermined`, 예: 위협정보가 없어 패키지를 보지 못함)는 `incomplete`(차단이 아니라 '검사 못 함'), 승인·조건부는 `review_required`. 자세한 표는 `shared/policies/checker-contract.yaml` 에 있습니다.
 
 체커 보고서를 별도로 만들려면 다음처럼 실행합니다(패키지 점검은 기본으로 포함됩니다).
 
@@ -222,6 +283,10 @@ gvskb scan C:\work\my-service -o 보안점검.md
 2. 옛 폴더의 `bin\`, `lib\`, `shared\` 는 더 이상 쓰이지 않습니다. 확인 후 지워도 됩니다(설치 영수증 `.vibecode-harness-install.json` 의 `retired_legacy_launcher` 에 바꾼 파일이 적혀 있습니다).
 3. 기존 프로젝트는 새 설치본으로 `gg update --project <폴더>` 를 한 번 실행합니다 — 0.3.0 은 lock 지문 전수 검사와 훅 등록 검사를 하므로, 이것 없이 `gg verify` 를 돌리면 "lock 이 구버전입니다" 로 막힙니다.
 
+### 0.4.0 으로 올렸더니 `gg verify` 가 막힙니다
+
+0.4.0 은 정책 파일과 실행기가 바뀌어 lock 지문이 달라집니다. 기존 프로젝트는 새 설치본으로 `gg update --project <폴더>` 를 한 번 실행합니다(보호 경로를 쓰므로 사람이 직접 실행합니다). 그다음 의존성이 있는 프로젝트는 `gg package baseline` 으로 기준 영수증을 만듭니다(조건부가 있으면 `--approve-review "<사유>"`). 첫 `gg verify` 는 영수증이 없어도 한 번은 안내만 하고, 그 뒤에는 막습니다.
+
 ### PowerShell이 `install.ps1` 실행을 막습니다
 
 다운로드한 파일의 차단 표시를 해제한 뒤 다시 실행합니다.
@@ -232,7 +297,7 @@ Unblock-File .\install.ps1
 
 ### 테스트가 실행되지 않습니다
 
-L2 이상에서는 프로젝트에 테스트 명령이 필요합니다. `package.json`의 `scripts.test` 또는 Python 프로젝트의 테스트 환경을 먼저 준비한 뒤 `gg verify --run-tests`를 다시 실행하세요.
+테스트는 프로젝트 코드를 실행하므로 `--run-tests` 를 붙여야 돕니다. 붙이지 않았거나 테스트 명령이 없으면 막지 않고 `advisories[]` 로 알립니다. `package.json`의 `scripts.test`(`node --test`) 또는 Python 프로젝트의 테스트 환경을 준비한 뒤 `gg verify --run-tests`를 다시 실행하세요.
 
 ### 운영 배포까지 자동으로 해 주나요?
 

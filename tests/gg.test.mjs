@@ -397,23 +397,31 @@ test("verify does not let a skipped checker pass", async () => {
   });
 });
 
+// 0.4.0(04a 0-1) — 시험을 '실행하지 않은 것'은 차단(30)이 아니라 안내다. 같은 뜻의 단정: 명시 없이는 프로젝트 코드를
+// 실행하지 않고(confirmation_required), 그 사실이 출력에 보인다. 시험 '실패'만 30 이다(위 시험).
 test("verify requires an explicit decision before it executes project tests", async () => {
   await withProject(makeProject, async (project) => {
     const result = await runGg(project, ["verify", "--skip-checker"]);
-    assert.equal(result.code, 30, result.stdout + result.stderr);
-    assert.match(result.stdout, /테스트 실행은 프로젝트 코드를 실행합니다/);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.test.status, "confirmation_required");
+    assert.match(out.test.reason, /테스트 실행은 프로젝트 코드를 실행합니다/);
+    assert.ok(out.advisories.some((line) => /--run-tests 로 명시/.test(line)), JSON.stringify(out.advisories));
   });
 });
 
-test("verify blocks test skipping above L1", async () => {
+test("verify reports (does not block) test skipping above L1", async () => {
   await withProject(() => makeProject({ level: "L2" }), async (project) => {
     const start = await runGg(project, ["start", "--brief", "민원 안내 화면을 만듭니다."]);
     assert.equal(start.code, 0, start.stdout + start.stderr);
     const design = await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"]);
     assert.equal(design.code, 0, design.stdout + design.stderr);
+    // 0.4.0 — L2 에서 --no-tests 는 받아들이지 않지만(시험 상태 blocked) verify 를 막지는 않고 안내한다.
     const result = await runGg(project, ["verify", "--no-tests", "--skip-checker"]);
-    assert.equal(result.code, 30, result.stdout + result.stderr);
-    assert.match(result.stdout, /L2 이상에서는 --no-tests/);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.test.status, "blocked");
+    assert.ok(out.advisories.some((line) => /L2 이상에서는 --no-tests/.test(line)), JSON.stringify(out.advisories));
   });
 });
 
@@ -489,15 +497,38 @@ test("start does not save a brief that resembles personal or secret data", async
   });
 });
 
-test("L2 build requires a confirmed visual design", async () => {
+// 0.4.0 — 기획·설계는 안내다. 예전 단정(설계 증적 없으면 build exit 10)을 같은 뜻의 안내 단정으로 바꿨다:
+// 빠진 설계 증적은 advisories 로 반드시 보이고, 기록하면 사라진다. 막지는 않는다.
+test("L2 build reports a missing visual design as an advisory, not a block", async () => {
   await withProject(() => makeProject({ level: "L2" }), async (project) => {
     const before = await runGg(project, ["build"]);
-    assert.equal(before.code, 10, before.stdout + before.stderr);
-    assert.match(before.stdout, /HTML 화면 시안을 확인/);
+    assert.equal(before.code, 0, before.stdout + before.stderr);
+    const beforeOut = JSON.parse(before.stdout);
+    assert.equal(beforeOut.status, "ready");
+    assert.ok(beforeOut.advisories.some((line) => /HTML 화면 시안을 확인/.test(line)), JSON.stringify(beforeOut.advisories));
+    assert.deepEqual(beforeOut.failures, []);
     assert.equal((await runGg(project, ["start", "--brief", "개인정보 없이 상태를 확인하는 내부 도구"])).code, 0);
     assert.equal((await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"])).code, 0);
     const after = await runGg(project, ["build"]);
     assert.equal(after.code, 0, after.stdout + after.stderr);
+    assert.deepEqual(JSON.parse(after.stdout).advisories, []);
+  });
+});
+
+test("L2 verify does not block on missing planning evidence — it lists advisories", async () => {
+  await withProject(() => makeProject({ level: "L2" }), async (project) => {
+    const result = await runGg(project, ["verify", "--run-tests"]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.status, "ready_for_portal_scan");
+    assert.equal(out.design_failures, undefined, "설계 증적은 더 이상 차단 사유 목록이 아니다");
+    assert.equal(out.advisories.length, 3);
+    assert.ok(out.advisories.some((line) => /핵심 화면 시안을 사용자에게 확인받으세요/.test(line)));
+    // 정책 위반은 여전히 막고, 그때도 안내는 함께 실린다.
+    await writeFile(join(project, "unsafe.go"), "package main\n");
+    const blocked = await runGg(project, ["verify", "--run-tests"]);
+    assert.equal(blocked.code, 10, blocked.stdout + blocked.stderr);
+    assert.equal(JSON.parse(blocked.stdout).advisories.length, 3);
   });
 });
 

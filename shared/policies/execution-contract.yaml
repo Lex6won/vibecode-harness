@@ -7,15 +7,18 @@ execution_contract:
       validates: [approved_signed_bundle, approved_track, runtime_availability, checker_connection]
     gg_start:
       creates: [feature_brief, work_status, screen_map]
-      validates: [user_scope, maturity_level, risk_questions]
+      advises: [user_scope, maturity_level, risk_questions]
     gg_design:
       creates: [screen_prototype, screen_function_spec, data_admin_decision]
-      validates: [visual_review_gate]
+      advises: [visual_review]
+      rule: "gg start·gg design 은 안내·기록용이다. 그 기록이 없어도 다음 단계를 막지 않는다(0.4.0)."
     gg_build:
       creates: [runnable_source, change_log]
-      validates: [allowed_language, approved_runtime, package_gate_before_install]
+      validates: [allowed_language, approved_runtime]
+      advises: [planning_and_design_records]
     gg_verify:
       validates: [harness_lock_integrity, policy_signature, syntax, tests, scenario_test, package_gate, raw_checker_scan, dependency_audit, evidence_redaction]
+      advises: [planning_and_design_records]
       exit_codes:
         0: commit_eligible_with_or_without_release_review
         10: policy_or_runtime_block
@@ -24,6 +27,19 @@ execution_contract:
         40: reserved_checker_block
         41: checker_incomplete
         42: checker_review_required
+    gg_package_add:
+      flow: [resolve_in_temporary_folder_without_running_code, full_checker_scan, install_exact_lock_with_scripts_disabled, receipt]
+      exit_codes:
+        0: installed
+        10: policy_or_track_or_missing_venv
+        20: checker_gate_blocked_or_institution_denied
+        41: incomplete_never_installed
+        42: review_required_human_approval_needed
+        70: install_failed_dependency_files_restored
+      human_only_flags: ["--approve-review <사유>", "--allow-scripts <이름>"]
+    gg_package_baseline:
+      creates: [package_baseline_receipt]
+      rule: "영수증 없는 기존 프로젝트의 지금 잠금 상태를 전수 검사한다. 차단이면 만들지 않고, 조건부는 사람 승인이 있어야 만든다."
     gg_release:
       validates: [gg_verify, full_checker_reports, sbom, human_approval, checker_machine_verdict]
       creates: [release_manifest, evidence_bundle]
@@ -36,12 +52,14 @@ execution_contract:
     release_rule: "Release remains checker_review_required. The machine verdict is preserved as evidence; approval happens only in the portal's human review."
 
   enforcement_points:
+    rule: "Claude Code and Codex are both primary tools. The commit hook (gg verify --hook) and CI are the baseline that applies equally to both tools and to people; the Claude Code PreToolUse hook is an earlier block on top."
     codex:
       instruction: "AGENTS.md communicates the shared workflow and completion conditions."
-      hard_gate: "Git hooks and CI execute gg verify."
+      pre_tool_hook: "Not installed by this harness version. Codex documents PreToolUse hooks as 'a useful guardrail, not a complete enforcement boundary'; this harness relies on the commit hook and CI for Codex."
+      hard_gate: "Git hooks and CI execute gg verify (language/runtime, harness integrity, dependency-receipt match)."
     claude_code:
       instruction: "CLAUDE.md communicates the shared workflow and completion conditions."
-      hook: "PreToolUse blocks direct package installation or sensitive changes without the documented gate; Stop checks gg verify evidence."
+      hook: "PreToolUse blocks direct package installation, unapproved languages/runtimes, writes to harness-protected files (policy, hooks, lock, receipts), and gg package add|baseline with the human-only flags --approve-review / --allow-scripts."
       hard_gate: "Git hooks and CI execute gg verify."
     git_and_ci:
       rule: "Direct push to main is prohibited. Required CI, human approval, and protected-branch rules are required before merge."
@@ -53,7 +71,7 @@ execution_contract:
 
   execution_safety:
     project_command_rule: "gg verify executes only commands declared in an approved template or harness.lock. It never evaluates arbitrary shell text."
-    install_rule: "Packages use a lockfile and lifecycle scripts are disabled by default. Exceptions require user approval and evidence."
+    install_rule: "Packages are installed only by `gg package add`: the lock is resolved in a temporary folder, scanned in full by the checker, and installed exactly as scanned (npm ci --ignore-scripts / pip --require-hashes --no-deps). Lifecycle scripts are disabled by default; `--allow-scripts <name>` is a human-only exception recorded in the receipt."
     local_first_run: "Before the first network, generated-script, or test action, show the impact and command and receive approval."
     ci_rule: "CI runs in an isolated environment without secrets. A release stops when checker evidence is incomplete, stale, or lacks the upstream machine verdict."
 

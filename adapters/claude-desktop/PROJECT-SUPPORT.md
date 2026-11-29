@@ -8,7 +8,9 @@ Use this file as the project context and use the repository Git gate as the
 enforcement point:
 
 1. Implement only files allowed by the recorded policy profile.
-2. Do not add a package or runtime directly; request an approved package review.
+2. Do not add a package or runtime directly. New packages go through
+   `gg package add` (checker-scanned, exact lock, scripts disabled); if it is
+   blocked, show the listed alternatives to the user and let them choose.
 3. Run `gg build` before committing.
 4. Treat `gg verify` as a local readiness check. The final security check is
    requested from the portal after development is complete.

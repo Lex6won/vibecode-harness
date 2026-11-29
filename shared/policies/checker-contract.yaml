@@ -1,5 +1,5 @@
 checker_contract:
-  version: "1.2"
+  version: "1.3"
   engine: "vibecode-checker (gvskb)"
   min_engine_version: "0.6.0"
   ownership: "The checker is an external engine. This harness must not change, patch, or recreate its verdict logic."
@@ -21,7 +21,7 @@ checker_contract:
   dependency_audit:
     default: "Since 0.6.0 the dependency audit runs by default in `local` mode (local intel cache only, zero network)."
     deprecated_flag: "`--check-deps` is now an alias of `--deps online` (external OSV/registry lookup). The harness does not pass it."
-    mode_control: "The harness never passes --deps. Institutions set GVSKB_DEPS_MODE through institution-profile.yaml `security.checker_env`."
+    mode_control: "gg verify never passes --deps; institutions set GVSKB_DEPS_MODE through institution-profile.yaml `security.checker_env`. The package path (gg package check/add/baseline) scans a temporary folder holding only lock or pinned files and passes --deps local --fail-on never (zero network; the verdict is read from gate)."
     closed_network: "Set GVSKB_MODE=offline and GVSKB_INTEL_REQUIRE_SIGNATURE=1 in checker_env; import the signed intel bundle via GVSKB_INTEL_DIR."
 
   scan_plans:
@@ -74,6 +74,13 @@ checker_contract:
     report_rule: "Do not copy, rename, or store report contents. Record only local path, SHA-256, and generated time."
 
   dependency_rule:
-    package_gate: "Before installing a package, invoke the approved package gate or checker package review path."
-    package_check_classification: "check-package exits 1 for both 'vulnerable' and 'unchecked'. Classify by JSON: checked=false -> incomplete(41); malicious/registry_rejected/not_found/in_kev or vulnerability_count>0 -> blocked(20); requires_review -> review_required; else passed."
+    package_gate: "New or changed packages are installed only through `gg package add` (resolve in a temporary folder without running code -> full checker scan -> install exactly the scanned lock with lifecycle scripts disabled -> receipt). `gg package check` reports the same verdict without installing. Direct installs stay blocked."
+    package_scan: "gvskb scan <temporary folder> --format json --stdout --deps local --fail-on never --env E1|E2. The folder holds only package.json/package-lock.json or a pinned requirements file; project source is never passed."
+    package_gate_mapping:
+      blocked_with_blocked_dependency: blocked   # exit 20 — never installed, no exception
+      conditional: review_required               # check exit 0; add/baseline exit 42 until a human passes --approve-review
+      approved: passed                           # exit 0
+      otherwise: incomplete                      # exit 41 — undetermined, complete=false, dependency_unchecked>0, blocked_source, blocked without a dependency reason, not JSON, no gate, a requested package missing from dependency_audit, checker missing or below min_engine_version
+    package_rule: "The harness does not classify packages itself (there is no 'one vulnerability blocks' rule). It copies gate.verdict, gate.block_reasons and the per-package rows of dependency_audit.audits[].checks[] into the receipt. The local denied list in package-policy.json is an institutional block applied before the checker, not a verdict."
+    package_implementation: "lib/checker-evidence.mjs PACKAGE_STATUS_BY_GATE · PACKAGE_EXIT_BY_STATUS · decidePackageGate"
     vendor_bundles: "The default dependency audit also audits discovered vendor bundles; scan-vendor-bundles is not a CLI command."
