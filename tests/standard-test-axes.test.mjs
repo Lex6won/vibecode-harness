@@ -153,7 +153,7 @@ test("A. Node 전용: tests/ 폴더가 있어도 PyPI 축은 pytest 를 고르�
   const project = await makeProject({ node: true, python: false }, python.env);
   try {
     const result = verdict((await runGg(project, ["verify", "--run-tests"], python.env)).stdout);
-    assert.equal(axis(result, "npm").command, "npm test");
+    assert.equal(axis(result, "npm").command, "node --test");
     // 핵심: tests/ 폴더가 있다는 이유만으로 PyPI 축을 실행하지 않는다.
     assert.equal(axis(result, "pypi").status, "not_configured");
     assert.equal(axis(result, "pypi").command, null);
@@ -184,7 +184,7 @@ test("C. 혼합: npm test 와 pytest 가 각각 정확히 한 번 실행된다",
   const project = await makeProject({ node: true, python: true, pythonMarker: true }, python.env);
   try {
     const result = verdict((await runGg(project, ["verify", "--run-tests"], python.env)).stdout);
-    assert.equal(axis(result, "npm").command, "npm test");
+    assert.equal(axis(result, "npm").command, "node --test");
     assert.equal(axis(result, "pypi").command, "python -m pytest -q");
     // 예전에는 여기서 npm 이 2, pypi 가 0 이었다.
     assert.equal(await runCount(project, "runs-node.log"), 1, "npm test 는 한 번만 실행돼야 한다");

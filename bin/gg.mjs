@@ -33,7 +33,7 @@ import {
 } from "../lib/dependency-state.mjs";
 
 /** 이 실행기의 판. package.json 의 version 과 같아야 한다(시험이 대조). lock 의 harness_version 과 다르면 알린다. */
-const HARNESS_VERSION = "0.4.0";
+const HARNESS_VERSION = "0.5.0";
 
 const EXIT = Object.freeze({
   OK: 0,
@@ -229,7 +229,7 @@ function usage() {
   node bin/gg.mjs migrate --project <폴더> --runtime gg_standard|python_internal|node_web|typescript_web|typescript_postgres [--level L1|L2|L3] [--force]
   node bin/gg.mjs doctor [--project <폴더>]
   node bin/gg.mjs start --project <폴더> --brief <업무 설명>
-  node bin/gg.mjs design --project <폴더> [--database yes|no] [--admin yes|no] [--external-api yes|no] [--confirm]
+  node bin/gg.mjs design --project <폴더> [--no-ui] [--database yes|no] [--admin yes|no] [--external-api yes|no] [--confirm]
   node bin/gg.mjs package check --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전>
       설치하지 않고 체커 판정만 봅니다(차단 20 · 판정 불가 41 · 조건부/통과 0).
   node bin/gg.mjs package add --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전> [--dev]
@@ -605,6 +605,7 @@ async function policyCheck(project, lock) {
     if (typeof lock[field] !== "string" || !lock[field]) { failures.push(`${LOCK_OUTDATED} (${field})`); return; }
     if ((await sha256(path)) !== lock[field]) failures.push(`${changedMessage} 원인: 이 사본이 lock 을 만든 하네스와 다릅니다(lock 의 harness_version: ${lock.harness_version || "없음"}, 실행 중인 하네스: ${HARNESS_VERSION}). gg update --project <폴더> 로 다시 적용하세요.`);
   };
+  await digestCheck("design_discovery_sha256", join(project, ".vibecode-harness", "policy", "design-discovery.yaml"), "설계 질문 파일이 없습니다. gg update 로 설치하세요.", "설계 질문 파일이 바뀌었습니다.");
   await digestCheck("policy_sha256", policySnapshot, "필수 정책 사본이 없습니다: harness-core.yaml", "하네스 정책 파일이 초기화 이후 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
   await digestCheck("institution_profile_sha256", profileSnapshot, "필수 정책 사본이 없습니다: institution-profile.yaml", "기관 프로파일이 초기화 이후 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
   await digestCheck("package_policy_sha256", packageSnapshot, "필수 정책 사본이 없습니다: package-policy.json", "패키지 정책이 초기화 이후 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
@@ -779,14 +780,10 @@ async function runNodeTests(project, options) {
   if (!options["run-tests"]) {
     return { status: "confirmation_required", command: declared, reason: "테스트 실행은 프로젝트 코드를 실행합니다. 내용을 확인한 뒤 --run-tests로 명시 실행하세요." };
   }
-  const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  if (!(await pathExists(npmCli))) {
-    return { status: "failed", command: "npm test", reason: "Node.js에 포함된 npm 실행기를 찾을 수 없습니다." };
-  }
   const testEnvironment = { ...process.env };
   delete testEnvironment.NODE_TEST_CONTEXT;
-  const result = await run(process.execPath, [npmCli, "test"], { cwd: project, env: testEnvironment });
-  return { status: result.code === 0 ? "passed" : "failed", command: "npm test", code: result.code, stderr: result.stderr.slice(-2000) };
+  const result = await run(process.execPath, ["--test"], { cwd: project, env: testEnvironment });
+  return { status: result.code === 0 ? "passed" : "failed", command: declared, code: result.code, stderr: result.stderr.slice(-2000) };
 }
 
 /**
@@ -1718,6 +1715,7 @@ async function installHarnessFiles(project) {
   await mkdir(join(harnessDir, "policy"), { recursive: true });
   await mkdir(join(harnessDir, "bin"), { recursive: true });
   await mkdir(join(harnessDir, "lib"), { recursive: true });
+  await cp(join(HARNESS_ROOT, "shared", "policies", "design-discovery.yaml"), join(harnessDir, "policy", "design-discovery.yaml"));
   await cp(POLICY_PATH, join(harnessDir, "policy", "harness-core.yaml"));
   await cp(INSTITUTION_PROFILE_PATH, join(harnessDir, "policy", "institution-profile.yaml"));
   await cp(POLICY_PROFILES_PATH, join(harnessDir, "policy", "policy-profiles.json"));
@@ -1735,9 +1733,19 @@ async function installHarnessFiles(project) {
   return harnessDir;
 }
 
+async function refreshManagedGuidance(project, lock) {
+  for (const [tool, source] of [["codex", CODEX_TEMPLATE_PATH], ["claude", CLAUDE_TEMPLATE_PATH]]) {
+    if (lock.managed_adapters?.[tool + "_companion"]) {
+      await mkdir(join(project, "." + tool), { recursive: true });
+      await cp(source, join(project, "." + tool, "vibecode-harness.md"));
+    }
+  }
+}
+
 /** lock 에 새길 지문. verify 가 이 값으로 변조를 잡는다. */
 async function harnessFileDigests(harnessDir) {
   return {
+    design_discovery_sha256: await sha256(join(harnessDir, "policy", "design-discovery.yaml")),
     policy_sha256: await sha256(join(harnessDir, "policy", "harness-core.yaml")),
     institution_profile_sha256: await sha256(join(harnessDir, "policy", "institution-profile.yaml")),
     policy_profiles_sha256: await sha256(join(harnessDir, "policy", "policy-profiles.json")),
@@ -1805,14 +1813,14 @@ async function initCommand(options) {
   if (includesTool(tools, TOOL_NAMES.codex)) {
     if (!(await pathExists(join(project, "AGENTS.md")))) await cp(CODEX_TEMPLATE_PATH, join(project, "AGENTS.md"));
     await mkdir(join(project, ".codex"), { recursive: true });
-    await writeFile(join(project, ".codex", "vibecode-harness.md"), "Use AGENTS.md and run gg verify before completion.\n", "utf8");
+    await cp(CODEX_TEMPLATE_PATH, join(project, ".codex", "vibecode-harness.md"));
     lock.managed_adapters.codex_companion = true;
   }
   let claudeSettingsStatus = "not_selected";
   if (includesTool(tools, TOOL_NAMES.claude)) {
     if (!(await pathExists(join(project, "CLAUDE.md")))) await cp(CLAUDE_TEMPLATE_PATH, join(project, "CLAUDE.md"));
     await mkdir(join(project, ".claude"), { recursive: true });
-    await writeFile(join(project, ".claude", "vibecode-harness.md"), "Use CLAUDE.md and run gg verify before completion.\n", "utf8");
+    await cp(CLAUDE_TEMPLATE_PATH, join(project, ".claude", "vibecode-harness.md"));
     const claudeSettingsPath = join(project, ".claude", "settings.json");
     lock.managed_adapters.claude_companion = true;
     if (!(await pathExists(claudeSettingsPath))) {
@@ -1859,7 +1867,7 @@ async function initCommand(options) {
           : `기존 pre-commit 훅(${relative(project, activeHook)})을 보존했습니다. 수동 병합이 필요합니다.`;
       } else {
         await mkdir(dirname(configuredHook), { recursive: true });
-        await writeFile(configuredHook, `#!/usr/bin/env sh\n${command}\n`, "utf8");
+        await writeFile(configuredHook, `#!/usr/bin/env sh\n${command}\n`, { encoding: "utf8", mode: 0o755 });
         const configured = await run("git", ["config", "core.hooksPath", ".githooks"], { cwd: project });
         hook = configured.code === 0 ? "Git pre-commit 훅을 설치했습니다." : "Git 훅 파일은 만들었지만 hooksPath 설정에 실패했습니다.";
       }
@@ -1942,6 +1950,7 @@ async function migrateCommand(options) {
   await writeJson(join(harnessDir, "backups", `${stamp}-harness.lock.json`), lock);
 
   await installHarnessFiles(project);
+  await refreshManagedGuidance(project, lock);
   const migrated = {
     ...lock,
     level,
@@ -2044,6 +2053,7 @@ async function updateCommand(options) {
   await writeJson(join(harnessDir, "backups", `${stamp}-harness.lock.json`), lock);
 
   await installHarnessFiles(project);
+  await refreshManagedGuidance(project, lock);
   const after = await harnessFileDigests(harnessDir);
   const changed = Object.keys(after).filter((key) => before[key] !== after[key]);
 
@@ -2129,7 +2139,7 @@ async function configureCommand(options) {
     const agents = join(project, "AGENTS.md");
     if (!(await pathExists(agents))) await cp(CODEX_TEMPLATE_PATH, agents);
     await mkdir(join(project, ".codex"), { recursive: true });
-    await writeFile(join(project, ".codex", "vibecode-harness.md"), "Use AGENTS.md and run gg verify before completion.\n", "utf8");
+    await cp(CODEX_TEMPLATE_PATH, join(project, ".codex", "vibecode-harness.md"));
     lock.managed_adapters.codex_companion = true;
     changes.added.push("codex");
   }
@@ -2138,7 +2148,7 @@ async function configureCommand(options) {
     const claude = join(project, "CLAUDE.md");
     if (!(await pathExists(claude))) await cp(CLAUDE_TEMPLATE_PATH, claude);
     await mkdir(join(project, ".claude"), { recursive: true });
-    await writeFile(join(project, ".claude", "vibecode-harness.md"), "Use CLAUDE.md and run gg verify before completion.\n", "utf8");
+    await cp(CLAUDE_TEMPLATE_PATH, join(project, ".claude", "vibecode-harness.md"));
     const settingsPath = join(project, ".claude", "settings.json");
     let settings = { hooks: { PreToolUse: [] } };
     if (await pathExists(settingsPath)) {
@@ -2323,7 +2333,7 @@ async function startCommand(options) {
   if (sensitive.length) throw new Error(`업무 설명에 개인정보 또는 비밀값으로 보이는 내용이 있습니다: ${sensitive.join(", ")}. 실제 값 대신 범주형 설명을 입력하세요.`);
   const path = join(project, "evidence", "feature-brief.md");
   if (await pathExists(path)) throw new Error("이미 feature-brief.md가 있습니다. 기존 요구사항을 덮어쓰지 않습니다.");
-  await writeFile(path, `# 업무 기능 요약\n\n${options.brief}\n\n## 확인할 질문\n\n- 누가 사용하나요? 실제 이름·부서명은 기록하지 않습니다.\n- 입력·확인·저장해야 할 정보의 범주는 무엇인가요?\n- 종료 뒤에도 결과를 다시 찾아야 하나요?\n- 다른 사람의 현황·오류·이력을 관리해야 하나요?\n- 개인정보·인증정보·외부 API·파일 업로드가 필요한가요?\n`, "utf8");
+  await writeFile(path, `# 업무 기능 요약\n\n${options.brief}\n\n## 합의한 내용\n\n- 필요한 결과와 완료 기준\n- 합성 입력과 기대 출력\n- 선택한 방법과 미결 질문\n- 최근 테스트·점검 참조\n\n이미 답한 항목은 요약한다. 결정에 영향을 주는 빈칸만 하나씩 묻는다.\n`, "utf8");
   print({ status: "created", artifact: path, next: "gg design --project <프로젝트 폴더>" });
 }
 
@@ -2334,6 +2344,19 @@ async function designCommand(options) {
   if (!(await pathExists(brief))) throw new Error("먼저 gg start로 업무 설명과 질문을 기록하세요.");
   const designDir = join(project, "evidence", "design");
   await mkdir(designDir, { recursive: true });
+  if (options["no-ui"]) {
+    const scenario = join(designDir, "input-output.md");
+    if (!(await pathExists(scenario))) {
+      await writeFile(scenario, "# 업무 입출력 예시\n\n공개·합성 입력과 기대 결과, 오류가 난 행의 처리, 완료 기준을 기록하세요.\n", "utf8");
+    }
+    await writeJson(join(designDir, "design-decision.json"), {
+      schema_version: 1, project_id: lock.project_id, visual_interface: "no_visual_interface",
+      database: yesNoOption(options, "database"), admin: yesNoOption(options, "admin"),
+      external_api: yesNoOption(options, "external-api"), created_at: new Date().toISOString()
+    });
+    print({ status: "design_artifacts_ready", scenario, next: "합성 입력과 기대 결과로 업무 테스트를 작성하세요." });
+    return;
+  }
   const artifacts = {
     screen_map: join(designDir, "screen-map.md"),
     function_spec: join(designDir, "screen-function-spec.md"),
@@ -2382,7 +2405,8 @@ async function designAdvisories(project, lock) {
   const advisories = [];
   if (!(await pathExists(join(project, "evidence", "feature-brief.md")))) advisories.push("안내: 업무 요약이 없습니다. gg start --brief \"<업무 설명>\" 으로 누가·무엇을·왜를 먼저 적어 두세요.");
   if (!(await pathExists(join(designDir, "design-decision.json")))) advisories.push("안내: DB·관리자·외부 연계 판단 기록이 없습니다. gg design 으로 업무 질문에 답해 두세요.");
-  if (!(await pathExists(join(designDir, "visual-review-receipt.json")))) advisories.push("안내: 화면이 있는 업무 도구는 핵심 화면 시안을 사용자에게 확인받으세요. HTML 화면 시안을 확인한 뒤 gg design --confirm 으로 기록합니다.");
+  const decision = await readJson(join(designDir, "design-decision.json")).catch(() => null);
+  if (decision?.visual_interface !== "no_visual_interface" && !(await pathExists(join(designDir, "visual-review-receipt.json")))) advisories.push("안내: 화면이 있는 업무 도구는 핵심 화면 시안을 사용자에게 확인받으세요. HTML 화면 시안을 확인한 뒤 gg design --confirm 으로 기록합니다.");
   return advisories;
 }
 
@@ -2451,6 +2475,12 @@ async function dependencyReceiptCheck(project) {
 
 async function verifyCommand(options) {
   const project = projectPath(options);
+  if (!(await pathExists(join(project, ".vibecode-harness", "harness.lock.json")))) {
+    print({ status: "not_initialized", project, reason: "선택한 폴더에 프로젝트 정책 lock이 없어 검사 범위를 확인할 수 없습니다.",
+      next: "관리 중인 서비스는 gg verify --project <해당 서비스 루트>로 실행하세요. 신규 등록은 그 서비스 루트에서만 gg init을 사용하세요. 별도로 관리하는 도구 저장소는 자체 시험 절차를 사용하세요." });
+    process.exitCode = EXIT.CHECKER_INCOMPLETE;
+    return;
+  }
   const lock = (await getLock(project)).value;
   // 깔린 판 알림(04a 6절) — 출력 맨 위.
   const versions = await harnessVersions(lock);

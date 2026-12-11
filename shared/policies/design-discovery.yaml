@@ -1,6 +1,8 @@
 design_discovery:
   principle: "공무원이 화면을 보고 업무 기능을 확인하도록 하고, 기술 용어 선택을 요구하지 않는다."
-  required_outputs:
+  intake: "입력·결과·완료 기준이 분명하면 진행한다. 모호할 때만 이미 답하지 않은 업무 질문 하나를 한다."
+  no_ui_outputs: [feature_brief, example_input_output, completion_criteria]
+  ui_outputs:
     - feature_brief
     - screen_map
     - interactive_or_static_screen_prototype

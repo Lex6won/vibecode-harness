@@ -21,6 +21,7 @@ harness_role:
     - "② 체커 게이트가 차단한 패키지 — 설치 경로는 gg package add 하나"
     - "③ 하네스 자체(훅·정책·lock·영수증)를 고치거나 끄는 일"
     - "④ 커밋 전 검증 실행과 의존성-영수증 대조"
+  dev_zone_commit: "플랫폼 관리 실행기가 정본 프로젝트의 후보 트리에 정책·패키지 영수증·테스트·체커 결과를 결속한다. 검사 누락·오류는 보류한다."
   layers: [pre_tool_hook, commit_hook, ci_and_portal]
   support_only: "패키지 대안 제시(alternatives[]) · 딸려 오는 것 알림 · 배포형(EXE) 안내 · 기획·설계·화면 시안 안내(advisories[]). 사용자 대신 고르지 않는다."
 
