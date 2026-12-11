@@ -588,3 +588,26 @@ test("미등록 프로젝트는 검색 범위를 넓히지 않고 판정 불가�
     await assert.rejects(stat(join(project, ".vibecode-harness")), { code: "ENOENT" });
   });
 });
+
+test("재귀 표식은 검증 성공을 반환하지 않는다", async () => {
+  await withProject(makeProject, async (project) => {
+    const result = await runGg(project, ["verify", "--hook"], { ...process.env, GG_VERIFY_RUNNING: "1" });
+    assert.equal(result.code, 41);
+    assert.equal(JSON.parse(result.stdout).status, "incomplete");
+  });
+});
+
+test("민감한 진단 문자열을 가려도 정책 차단과 영수증은 보존한다", async () => {
+  await withProject(makeProject, async (project) => {
+    const marker = "synthetic@example.invalid";
+    await writeFile(join(project, marker + ".go"), "package demo");
+    const result = await runGg(project, ["verify"]);
+    assert.equal(result.code, 10);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.status, "blocked");
+    assert.ok(!result.stdout.includes(marker));
+    const receipt = await readFile(output.receipt, "utf8");
+    assert.ok(!receipt.includes(marker));
+    assert.match(receipt, /민감정보 가림/);
+  });
+});

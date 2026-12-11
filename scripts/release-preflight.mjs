@@ -77,7 +77,7 @@ async function main() {
   if (options.bundle) {
     const bundle = resolve(options.bundle);
     const trust = resolve(options.trust || join(root, "shared", "trust", "approved-signers.json"));
-    const verified = await verifyBundle({ bundleDir: bundle, trustPath: trust });
+    const verified = await verifyBundle({ bundleDir: bundle, trustPath: trust, channel });
     if (verified.status !== "verified") errors.push(`bundle verification failed: ${verified.reason || verified.status}.`);
     else {
       if (verified.manifest.version !== version) errors.push(`bundle version ${verified.manifest.version} does not match ${version}.`);

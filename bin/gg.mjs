@@ -238,7 +238,7 @@ function usage() {
       사람만: --approve-review "<사유>"(조건부 승인) · --allow-scripts <이름,…>(설치 스크립트 허용). AI 도구는 훅이 막습니다.
   node bin/gg.mjs package baseline --project <폴더> [--approve-review "<사유>"]
       영수증이 없는 기존 프로젝트의 지금 잠금 상태를 전수 검사해 기준 영수증을 만듭니다(설치하지 않음).
-  node bin/gg.mjs bundle verify --bundle <승인 번들 폴더> [--trust <기관 공개키 목록>]
+  node bin/gg.mjs bundle verify --bundle <승인 번들 폴더> [--trust <기관 공개키 목록>] [--channel production|demonstration]
   node bin/gg.mjs bundle status --installed <설치 폴더> [--candidate <포털에서 받은 승인 번들 폴더>] [--trust <기관 공개키 목록>]
   node bin/gg.mjs bundle cleanup --bundle <설치 폴더> --previous-manifest <이전 승인 manifest> [--backup-dir <폴더>]
   node bin/gg.mjs build --project <폴더>
@@ -740,7 +740,22 @@ async function runtimeCheck(lock) {
   return checks;
 }
 
+// Preserve the verdict and exit code when diagnostic text contains sensitive data.
+function redactVerifyEvidence(value) {
+  if (Array.isArray(value)) return value.map(redactVerifyEvidence);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+      if (key === "report") return [key, "[원본 보고서 생략]"];
+      if (/^(?:api[_-]?key|secret|password|token)$/i.test(key)) return [key, "[가림]"];
+      return [key, redactVerifyEvidence(item)];
+    }));
+  }
+  if (typeof value !== "string" || /^[0-9a-f]{64}$/i.test(value)) return value;
+  return sensitiveTextFindings(value).length ? "[민감정보 가림]" : value;
+}
+
 async function writeReceipt(project, name, payload) {
+  if (name === "verify") payload = redactVerifyEvidence(payload);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const path = join(project, "evidence", `${stamp}-${name}.json`);
   await writeJson(path, { schema_version: 1, created_at: new Date().toISOString(), ...payload });
@@ -1550,7 +1565,7 @@ async function bundleCommand(options) {
   const trustPath = resolve(options.trust || TRUST_PATH);
   if (action === "verify") {
     if (!options.bundle || options.bundle === true) throw new Error("bundle verify에는 --bundle <승인 번들 폴더>가 필요합니다.");
-    const result = await verifyBundle({ bundleDir: resolve(options.bundle), trustPath });
+    const result = await verifyBundle({ bundleDir: resolve(options.bundle), trustPath, channel: options.channel });
     print(result);
     if (result.status !== "verified") process.exitCode = EXIT.CHECKER_INCOMPLETE;
     return;
@@ -2481,10 +2496,16 @@ async function verifyCommand(options) {
     process.exitCode = EXIT.CHECKER_INCOMPLETE;
     return;
   }
+  if (process.env.GG_VERIFY_RUNNING === "1") {
+    print({ status: "incomplete", reason: "중복 verify 호출을 중단했습니다. 상위 검사의 결과를 확인하세요." });
+    process.exitCode = EXIT.CHECKER_INCOMPLETE;
+    return;
+  }
+  process.env.GG_VERIFY_RUNNING = "1";
   const lock = (await getLock(project)).value;
   // 깔린 판 알림(04a 6절) — 출력 맨 위.
   const versions = await harnessVersions(lock);
-  const out = (fields) => print({ harness_versions: versions, ...fields });
+  const out = (fields) => print(redactVerifyEvidence({ harness_versions: versions, ...fields }));
   // 하네스가 막는 것은 넷뿐이다(04a 0-1). ① 언어·런타임 위반과 ③ 하네스 변조는 policyCheck(10), ④ 의존성 영수증은 20,
   // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다. ② 패키지 차단은 gg package add 가 막고 ④가 확인한다.
   const policyFailures = await policyCheck(project, lock);

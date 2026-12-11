@@ -66,8 +66,8 @@ execution_contract:
 
   hook_safety:
     installation: "gg init never overwrites existing .git/hooks. It creates a project .githooks directory and requires backup, merge, or user confirmation for an existing core.hooksPath."
-    recursion: "Hooks use an expiry marker and GG_VERIFY_RUNNING to prevent recursive gg verify calls."
-    bypass: "A --no-verify hook bypass is logged and cannot bypass CI evidence requirements."
+    recursion: "gg verify sets GG_VERIFY_RUNNING=1 for its child processes; a nested gg verify reports incomplete with exit 41. The marker cannot authorize a commit."
+    bypass: "An AI-tool attempt to commit with --no-verify/-n is blocked by the Claude PreToolUse hook and recorded as evidence/<time>-<uuid>-bypass-attempt.json (no command text). It cannot bypass CI evidence requirements."
 
   execution_safety:
     project_command_rule: "gg verify executes only commands declared in an approved template or harness.lock. It never evaluates arbitrary shell text."
