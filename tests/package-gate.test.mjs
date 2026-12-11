@@ -76,3 +76,15 @@ test("이름 비교 — PyPI 는 PEP 503, npm 은 소문자", () => {
   assert.equal(normalizePackageName("pypi", "zope.interface"), "zope-interface");
   assert.equal(normalizePackageName("npm", "@Types/Node"), "@types/node");
 });
+
+test("노후 인텔·신규 버전 대기는 원 판정을 보존하고 일반 승인으로 설치할 수 없다", () => {
+  for (const patch of [{ intel_gap: "stale" }, { intel_gap: "missing" }, { conditional_criteria: ["cooldown"] }, { conditional_criteria: ["intel_stale"] }]) {
+    const report = structuredClone(REAL_HIGH);
+    Object.assign(report.gate, patch);
+    const decision = decidePackageGate({ report, exitCode: 0 });
+    assert.equal(decision.gate.verdict, "conditional");
+    assert.equal(decision.status, "incomplete");
+    assert.equal(PACKAGE_EXIT_BY_STATUS.add[decision.status], 41);
+  }
+  assert.equal(decidePackageGate({ report: REAL_CLEAN, exitCode: null }).status, "incomplete");
+});

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { realpathSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { hookBypassFailure, humanOnlyFlagFailure, isDirectPackageInstall, languageFailureForPath, npmScriptInstallFailure, protectedPathCommandFailure, protectedPathFailure, resolvePolicyProfile, runtimeFailureForCommand } from "../lib/policy-engine.mjs";
+import { harnessProjectForDirectory, hookBypassFailure, humanOnlyFlagFailure, isDirectPackageInstall, languageFailureForPath, npmScriptInstallFailure, protectedPathCommandFailure, protectedPathFailure, resolvePolicyProfile, runtimeFailureForCommand } from "../lib/policy-engine.mjs";
 
 function block(message) {
   process.stderr.write(`바이브코드 하네스 차단: ${message}\n`);
@@ -14,6 +15,24 @@ const DIRECT_INSTALL_MESSAGE = "새 패키지는 직접 설치하지 않습니�
 /** 세션 작업 폴더의 package.json scripts — `npm run x` 안에 숨긴 설치를 보기 위해서다. 못 읽으면 null(2겹이 받는다). */
 function sessionScripts(cwd) {
   try { return JSON.parse(readFileSync(join(resolve(cwd || process.cwd()), "package.json"), "utf8")).scripts || null; } catch { return null; }
+}
+
+/**
+ * 훅 우회 시도 기록(execution-contract hook_safety.bypass) — 막는 것으로 끝내지 않고 `evidence/<시각>-bypass-attempt.json` 에 남긴다.
+ * 운영 지표 '우회 징후' 의 근거다. 하네스가 깔린 프로젝트(harness.lock.json 이 있는 폴더)에서만 쓰고,
+ * 명령 원문은 넣지 않는다(비밀값이 섞일 수 있다). 기록에 실패해도 차단은 그대로 한다.
+ */
+function recordBypassAttempt(cwd, kind) {
+  try {
+    const project = harnessProjectForDirectory(realpathSync(cwd || process.cwd()));
+    if (!project) return;
+    const dir = join(project, "evidence");
+    mkdirSync(dir, { recursive: true });
+    if (realpathSync(dir) !== dir) return;
+    const now = new Date();
+    const path = join(dir, `${now.toISOString().replace(/[:.]/g, "-")}-${randomUUID()}-bypass-attempt.json`);
+    writeFileSync(path, JSON.stringify({ schema_version: 1, created_at: now.toISOString(), kind: "bypass_attempt", attempt: kind, source: "claude_pre_tool_hook", blocked: true }, null, 2) + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
+  } catch { /* 기록 실패가 차단을 풀지 않는다 */ }
 }
 
 let raw = "";
@@ -47,6 +66,7 @@ try {
     } else if (humanOnlyFailure) {
       block(humanOnlyFailure);
     } else if (bypassFailure) {
+      recordBypassAttempt(event.cwd, "git_commit_no_verify");
       block(bypassFailure);
     } else if (runtimeFailure) {
       block(runtimeFailure);

@@ -92,6 +92,20 @@ test("gg bundle verify exposes only the verified result to callers", async () =>
   }
 });
 
+test("운영 배포는 운영 범위로 등록된 키의 서명만 허용한다", async (t) => {
+  const fixture = await makeBundle();
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  t.after(() => rm(fixture.trustPath, { force: true }));
+  const trust = JSON.parse(await readFile(fixture.trustPath, "utf8"));
+  const args = ["bundle", "verify", "--bundle", fixture.root, "--trust", fixture.trustPath, "--channel", "production"];
+  for (const scope of [undefined, "demonstration-only", "production"]) {
+    trust.signers[0].scope = scope;
+    await writeFile(fixture.trustPath, JSON.stringify(trust));
+    const result = await runGg(args);
+    assert.equal(result.code, scope === "production" ? 0 : 41);
+  }
+});
+
 test("a changed bundle file requires repair instead of passing", async () => {
   const fixture = await makeBundle();
   try {

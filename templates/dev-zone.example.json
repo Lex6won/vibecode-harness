@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "project_id": "pilot-service",
+  "repository": "/srv/dev/pilot-service",
+  "actor_kind": "agent",
+  "policy_sha256": "REPLACE_WITH_APPROVED_POLICY_BUNDLE_SHA256",
+  "git": "/usr/bin/git",
+  "evidence_directory": "/var/lib/harness/pilot-service/audit",
+  "proof_directory": "/var/lib/harness/pilot-service/proofs",
+  "max_age_seconds": 300
+}

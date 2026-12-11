@@ -562,3 +562,52 @@ test("release always requires human review", async () => {
     assert.match(await readFile(join(project, "evidence", "release-manifest.json"), "utf8"), /사람 검토/);
   });
 });
+
+test("화면 없는 업무에는 합성 입출력 시나리오와 설치된 질문집을 제공한다", async () => {
+  await withProject(() => makeProject({ level: "L2" }), async (project) => {
+    for (const tool of [".claude", ".codex"]) {
+      assert.match(await readFile(join(project, tool, "vibecode-harness.md"), "utf8"), /no-ui/);
+    }
+    assert.match(await readFile(join(project, ".vibecode-harness", "policy", "design-discovery.yaml"), "utf8"), /no_ui_outputs/);
+    assert.equal((await runGg(project, ["start", "--brief", "공개 합성 행 집계"])).code, 0);
+    assert.equal((await runGg(project, ["design", "--no-ui"])).code, 0);
+    const dir = join(project, "evidence", "design");
+    assert.match(await readFile(join(dir, "input-output.md"), "utf8"), /기대 결과/);
+    await assert.rejects(stat(join(dir, "screen-prototype.html")), { code: "ENOENT" });
+    const verified = await runGg(project, ["verify"]);
+    assert.equal(verified.code, 0);
+    assert.doesNotMatch(verified.stdout, /HTML 화면 시안을 확인/);
+  });
+});
+
+test("미등록 프로젝트는 검색 범위를 넓히지 않고 판정 불가로 안내한다", async () => {
+  await withProject(() => mkdtemp(join(tmpdir(), "harness-unregistered-")), async (project) => {
+    const result = await runGg(project, ["verify"]);
+    assert.equal(result.code, 41);
+    assert.equal(JSON.parse(result.stdout).status, "not_initialized");
+    await assert.rejects(stat(join(project, ".vibecode-harness")), { code: "ENOENT" });
+  });
+});
+
+test("재귀 표식은 검증 성공을 반환하지 않는다", async () => {
+  await withProject(makeProject, async (project) => {
+    const result = await runGg(project, ["verify", "--hook"], { ...process.env, GG_VERIFY_RUNNING: "1" });
+    assert.equal(result.code, 41);
+    assert.equal(JSON.parse(result.stdout).status, "incomplete");
+  });
+});
+
+test("민감한 진단 문자열을 가려도 정책 차단과 영수증은 보존한다", async () => {
+  await withProject(makeProject, async (project) => {
+    const marker = "synthetic@example.invalid";
+    await writeFile(join(project, marker + ".go"), "package demo");
+    const result = await runGg(project, ["verify"]);
+    assert.equal(result.code, 10);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.status, "blocked");
+    assert.ok(!result.stdout.includes(marker));
+    const receipt = await readFile(output.receipt, "utf8");
+    assert.ok(!receipt.includes(marker));
+    assert.match(receipt, /민감정보 가림/);
+  });
+});
