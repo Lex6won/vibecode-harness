@@ -42,6 +42,12 @@ async function main() {
   if (!installerSpec.includes(`#define AppVersion "${version}"`)) errors.push("Inno Setup AppVersion must match package.json version.");
   if (!(await exists(join(root, "gg.cmd")))) errors.push("gg.cmd is required for the signed Windows bundle.");
   if (!(await exists(join(root, "manager.ps1")))) errors.push("manager.ps1 is required for the signed Windows bundle.");
+  // A valid signature alone does not guarantee all runtime files were packaged.
+  const runtimeFiles = ["bin/gg.mjs", "bin/claude-pre-tool.mjs", "lib/planning.mjs", "lib/test-results.mjs", "lib/pc-policy.mjs",
+    "lib/release-integrity.mjs", "lib/policy-engine.mjs", "lib/dependency-state.mjs", "lib/checker-evidence.mjs"];
+  for (const file of runtimeFiles) {
+    if (!(await exists(join(root, file)))) errors.push("missing runtime file: " + file);
+  }
   const supported = releaseIndex.capabilities?.supported_tools || [];
   for (const tool of ["codex", "claude-code", "claude-desktop", "chatgpt-codex-desktop", "lovable-github"]) {
     if (!supported.includes(tool)) errors.push(`portal capabilities is missing ${tool}.`);
@@ -82,6 +88,10 @@ async function main() {
     else {
       if (verified.manifest.version !== version) errors.push(`bundle version ${verified.manifest.version} does not match ${version}.`);
       if (!verified.manifest.files.some((file) => file.path === "gg.cmd")) errors.push("signed bundle manifest is missing gg.cmd.");
+      for (const file of runtimeFiles) {
+        const entry = verified.manifest.files.find(item => item.path === file);
+        if (!entry || entry.sha256 !== await sha256File(join(root, file))) errors.push("missing or mismatched runtime file: " + file);
+      }
       result.bundle = { status: verified.status, bundle_id: verified.manifest.bundle_id, version: verified.manifest.version, signer_key_id: verified.signer_key_id };
     }
   }

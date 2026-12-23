@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -482,9 +483,114 @@ test("start and design create user-facing planning artifacts without overwriting
     assert.equal(start.code, 0, start.stdout + start.stderr);
     const design = await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"]);
     assert.equal(design.code, 0, design.stdout + design.stderr);
+    assert.equal(JSON.parse(design.stdout).planning.review, "unconfirmed");
+    await assert.rejects(stat(join(project, "evidence/design/visual-review-receipt.json")), { code: "ENOENT" });
+    const confirmed = await runGg(project, ["design", "--confirm"]);
+    assert.equal(JSON.parse(confirmed.stdout).planning.review, "confirmed");
     assert.match(await readFile(join(project, "evidence", "feature-brief.md"), "utf8"), /반복 업무/);
     assert.match(await readFile(join(project, "evidence", "design", "data-and-admin-decision.md"), "utf8"), /관리자/);
     assert.match(await readFile(join(project, "evidence", "design", "visual-review-receipt.json"), "utf8"), /html_prototype/);
+  });
+});
+
+test("업무 질문은 빈칸만 안내하고 변경된 요약·시안·결정을 구분한다", async () => {
+  await withProject(() => makeProject({ level: "L2" }), async project => {
+    async function invoke(...args) {
+      const response = await runGg(project, args);
+      assert.equal(response.code, 0, response.stderr);
+      return JSON.parse(response.stdout);
+    }
+    const start = await invoke("start", "--brief", "미제출 목록 대조", "--security", "외부 전송 없음");
+    assert.deepEqual(start.requirements.missing, ["입력", "출력", "완료 기준"]);
+    assert.equal(start.requirements.next_question, null);
+    assert.notEqual((await runGg(project, ["start", "--brief", "교체"])).code, 0);
+    const edited = (await readFile(start.artifact, "utf8")) + "- 입력: 가상 목록\n- 출력: <script>합성</script>\n- 완료 기준: 미제출 1곳\n";
+    await writeFile(start.artifact, edited);
+    assert.equal((await invoke("start", "--check")).requirements.status, "recorded");
+    const design = await invoke("design", "--database", "no", "--admin", "yes", "--external-api", "no");
+    const files = design.artifacts;
+    const html = await readFile(files.prototype, "utf8");
+    assert.match(html, /미제출 1곳 · 다팀/);
+    assert.match(html, /관리 화면/);
+    assert.match(html, /&lt;script&gt;/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.equal((await invoke("design", "--request-changes", "목록 순서 변경")).planning.review, "changes_requested");
+    await writeFile(files.prototype, html + "\n<!-- 담당자 수정 -->");
+    assert.equal((await invoke("build")).planning.review, "stale");
+    const confirmation = await invoke("design", "--confirm");
+    assert.equal(confirmation.status, "design_confirmed");
+    assert.equal(confirmation.planning.review, "confirmed");
+    assert.match(await readFile(files.prototype, "utf8"), /담당자 수정/);
+    assert.equal(JSON.parse(await readFile(files.decision, "utf8")).admin, "yes");
+    const receipt = JSON.parse(await readFile(files.visual_review, "utf8"));
+    assert.equal(receipt.artifact.relative_path, "evidence/design/screen-prototype.html");
+    assert.match(receipt.artifact.sha256, /^[a-f0-9]{64}$/);
+    assert.equal(receipt.outcome, "confirmed");
+    await writeFile(start.artifact, edited + "\n기준 변경");
+    assert.equal((await invoke("verify")).planning.review, "stale");
+    await writeFile(start.artifact, edited);
+    assert.equal((await invoke("design", "--database", "yes")).planning.review, "stale");
+    await writeFile(files.visual_review, "{");
+    assert.equal((await invoke("verify")).planning.review, "invalid");
+    assert.equal(await readFile(files.visual_review, "utf8"), "{");
+  });
+});
+
+test("설계 입력과 수정 의견의 민감값 거부 및 기존 파일 보존", async () => {
+  await withProject(makeProject, async project => {
+    for (const field of ["input", "output", "criteria", "security"]) {
+      const bad = await runGg(project, ["start", "--brief", "합성 사례", "--" + field + "=token=synthetic-value"]);
+      assert.equal(bad.code, 70);
+      assert.doesNotMatch(bad.stdout + bad.stderr, /synthetic-value/);
+    }
+    const start = await runGg(project, ["start", "--brief", "행 변환"]);
+    const plan = JSON.parse((await runGg(project, ["design", "--no-ui"])).stdout);
+    assert.equal(plan.type, "convert");
+    const original = await readFile(plan.scenario, "utf8");
+    assert.match(original, /변환 2행/);
+    await writeFile(plan.scenario, original + "기준 보완");
+    const invalid = await runGg(project, ["design", "--no-ui", "--request-changes", "token=synthetic-value"]);
+    assert.equal(invalid.code, 70);
+    assert.doesNotMatch(invalid.stdout + invalid.stderr, /synthetic-value/);
+    assert.equal((await runGg(project, ["design", "--no-ui", "--confirm"])).code, 0);
+    assert.match(await readFile(plan.scenario, "utf8"), /기준 보완/);
+    await writeFile(JSON.parse(start.stdout).artifact, "token=synthetic-value");
+    assert.equal((await runGg(project, ["design", "--no-ui"])).code, 70);
+    assert.equal((await runGg(project, ["start", "--check"])).code, 70);
+  });
+});
+
+test("검증 안내는 생략·미구성·미실행·0건과 실제 시험 결과를 구분한다", async () => {
+  for (const [source, expected, label, exit] of [
+    ["", "unverified", "미확인", 0],
+    ["import test from 'node:test'; test.skip('skip', () => {});", "skipped", "생략", 0],
+    ["import test from 'node:test'; test('yes', () => {}); test.skip('skip', () => {});", "partial", "일부 생략", 0],
+    ["import test from 'node:test'; test('yes', () => {});", "passed", "통과", 0],
+    ["import test from 'node:test'; test('no', () => { throw Error('sample'); });", "failed", "실패", 30]
+  ]) {
+    await withProject(makeProject, async project => {
+      if (!source) await rm(join(project, "app.test.js"));
+      else await writeFile(join(project, "app.test.js"), source);
+      const run = await runGg(project, ["verify", "--run-tests"]);
+      assert.equal(run.code, exit, run.stderr || run.stdout);
+      const out = JSON.parse(run.stdout);
+      assert.equal(out.test.status, expected, run.stdout);
+      assert.ok(out.summary.tests[0].includes(label));
+      assert.match(out.summary.release, /담당자 검토/);
+      assert.deepEqual(JSON.parse(await readFile(out.receipt, "utf8")).summary, out.summary);
+    });
+  }
+  await withProject(makeProject, async project => {
+    const verify = async (...args) => JSON.parse((await runGg(project, ["verify", ...args])).stdout);
+    assert.match((await verify()).summary.tests[0], /미실행/);
+    assert.match((await verify("--hook")).summary.tests[0], /미실행/);
+    assert.match((await verify("--no-tests")).summary.tests[0], /생략/);
+    await writeFile(join(project, "package.json"), "{}");
+    assert.match((await verify()).summary.tests[0], /미구성/);
+    await writeFile(join(project, ".vibecode-harness/lib/planning.mjs"), "// modified");
+    const blocked = await verify();
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.summary.tests[0], /미실행/);
   });
 });
 
@@ -505,10 +611,13 @@ test("L2 build reports a missing visual design as an advisory, not a block", asy
     assert.equal(before.code, 0, before.stdout + before.stderr);
     const beforeOut = JSON.parse(before.stdout);
     assert.equal(beforeOut.status, "ready");
-    assert.ok(beforeOut.advisories.some((line) => /HTML 화면 시안을 확인/.test(line)), JSON.stringify(beforeOut.advisories));
+    assert.ok(beforeOut.advisories.some(line => line.includes("업무 요약")));
+    assert.ok(!beforeOut.advisories.some(line => line.includes("화면 시안")));
     assert.deepEqual(beforeOut.failures, []);
-    assert.equal((await runGg(project, ["start", "--brief", "개인정보 없이 상태를 확인하는 내부 도구"])).code, 0);
-    assert.equal((await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no", "--confirm"])).code, 0);
+    assert.equal((await runGg(project, ["start", "--brief", "제출 현황", "--input", "가상 자료", "--output", "완료 수",
+      "--criteria", "합성 자료 두 건 집계", "--security", "외부 전송 없음"])).code, 0);
+    assert.equal((await runGg(project, ["design", "--database", "no", "--admin", "no", "--external-api", "no"])).code, 0);
+    assert.equal((await runGg(project, ["design", "--confirm"])).code, 0);
     const after = await runGg(project, ["build"]);
     assert.equal(after.code, 0, after.stdout + after.stderr);
     assert.deepEqual(JSON.parse(after.stdout).advisories, []);
@@ -522,13 +631,13 @@ test("L2 verify does not block on missing planning evidence — it lists advisor
     const out = JSON.parse(result.stdout);
     assert.equal(out.status, "ready_for_portal_scan");
     assert.equal(out.design_failures, undefined, "설계 증적은 더 이상 차단 사유 목록이 아니다");
-    assert.equal(out.advisories.length, 3);
-    assert.ok(out.advisories.some((line) => /핵심 화면 시안을 사용자에게 확인받으세요/.test(line)));
+    assert.equal(out.advisories.length, 1);
+    assert.match(out.advisories[0], /업무 요약/);
     // 정책 위반은 여전히 막고, 그때도 안내는 함께 실린다.
     await writeFile(join(project, "unsafe.go"), "package main\n");
     const blocked = await runGg(project, ["verify", "--run-tests"]);
     assert.equal(blocked.code, 10, blocked.stdout + blocked.stderr);
-    assert.equal(JSON.parse(blocked.stdout).advisories.length, 3);
+    assert.deepEqual(JSON.parse(blocked.stdout).advisories, out.advisories);
   });
 });
 
@@ -609,5 +718,176 @@ test("민감한 진단 문자열을 가려도 정책 차단과 영수증은 보�
     const receipt = await readFile(output.receipt, "utf8");
     assert.ok(!receipt.includes(marker));
     assert.match(receipt, /민감정보 가림/);
+  });
+});
+
+test("구버전 합성 프로젝트는 갱신 전 차단하고 갱신 후 모든 실행 모듈과 원래 업무 기록을 보존한다", async () => {
+  await withProject(makeProject, async project => {
+    const dir = join(project, ".vibecode-harness");
+    const path = join(dir, "harness.lock.json");
+    const lock = JSON.parse(await readFile(path, "utf8"));
+    const modules = [["planning", "planning"], ["test-results", "test_results"], ["pc-policy", "pc_policy"]];
+    delete lock.delivery_target;
+    for (const [file, field] of modules) {
+      await rm(join(dir, "lib", file + ".mjs"));
+      delete lock[field + "_sha256"];
+    }
+    lock.harness_version = "0.4.0";
+    const oldRunner = "// previous synthetic runner\n";
+    lock.runner_sha256 = createHash("sha256").update(oldRunner).digest("hex");
+    await writeFile(join(dir, "bin/gg.mjs"), oldRunner);
+    await writeFile(path, JSON.stringify(lock));
+    const legacy = join(project, "evidence", "design");
+    await mkdir(legacy, { recursive: true });
+    const brief = "# 업무 기능 요약\n\n합성 목록 비교\n\n## 합의한 내용\n\n- 필요한 결과와 완료 기준\n";
+    const decision = { project_id: lock.project_id, schema_version: 1, visual_interface: "html_prototype", database: "no", admin: "no", external_api: "no" };
+    const receipt = JSON.stringify({ project_id: lock.project_id, schema_version: 1, reviewed_at: new Date().toISOString(),
+      review_kind: "html_prototype", prototype: "evidence/design/screen-prototype.html", decision });
+    await writeFile(join(project, "evidence/feature-brief.md"), brief);
+    await writeFile(join(legacy, "design-decision.json"), JSON.stringify(decision));
+    await writeFile(join(legacy, "screen-prototype.html"), "<main>합성 기존 화면</main>");
+    await writeFile(join(legacy, "visual-review-receipt.json"), receipt);
+    const blocked = await runGg(project, ["verify"]);
+    assert.equal(blocked.code, 10);
+    assert.match(blocked.stdout, /gg update/);
+    const update = await runGg(project, ["update"]);
+    assert.equal(update.code, 0, update.stderr);
+    const refreshed = JSON.parse(await readFile(path, "utf8"));
+    for (const [file, field] of modules) {
+      const content = await readFile(join(dir, "lib", file + ".mjs"));
+      assert.deepEqual(content, await readFile(join(harnessRoot, "lib", file + ".mjs")));
+      assert.equal(createHash("sha256").update(content).digest("hex"), refreshed[field + "_sha256"]);
+    }
+    const copy = await runCommand(process.execPath, [join(dir, "bin/gg.mjs"), "verify", "--project", project, "--hook"], project);
+    assert.equal(copy.code, 0, copy.stderr || copy.stdout);
+    assert.equal(JSON.parse(copy.stdout).planning.review, "legacy");
+    assert.equal((await runGg(project, ["design"])).code, 0);
+    assert.equal(await readFile(join(legacy, "visual-review-receipt.json"), "utf8"), receipt);
+    assert.equal(await readFile(join(legacy, "screen-prototype.html"), "utf8"), "<main>합성 기존 화면</main>");
+    assert.equal(await readFile(join(project, "evidence/feature-brief.md"), "utf8"), brief);
+    delete refreshed.planning_sha256;
+    await writeFile(path, JSON.stringify(refreshed));
+    assert.equal((await runGg(project, ["verify"])).code, 10);
+    assert.equal((await runGg(project, ["update"])).code, 0);
+    await writeFile(join(dir, "lib/test-results.mjs"), "// changed");
+    assert.equal((await runGg(project, ["verify"])).code, 10);
+  });
+});
+
+test("자유 설명과 불확실성은 그대로 남기고 설계 조건이 달라져도 수정 의견을 잃지 않는다", async () => {
+  await withProject(() => makeProject({level:"L2"}), async project => {
+    const call = async (...args) => {
+      const run = await runGg(project, args);
+      assert.equal(run.code, 0, run.stderr);
+      return JSON.parse(run.stdout);
+    };
+    const brief = "가상 목록 비교\n- 출력: a=b=c\n외부 연계는 잘 모르겠음";
+    const start = await call("start", "--brief=" + brief);
+    assert.equal(start.requirements.status, "uncertain");
+    assert.equal(start.requirements.next_question, null);
+    assert.ok((await readFile(start.artifact, "utf8")).includes("> - 출력: a=b=c"));
+    assert.notEqual((await runGg(project, ["start", "--check", "--input", "무시 금지"])).code, 0);
+    const first = await call("design", "--no-ui", "--request-changes", "누락된 항목 먼저");
+    assert.equal(first.planning.pending_changes, true);
+    const second = await call("design", "--database", "no", "--request-changes", "중복 제외");
+    assert.equal(second.planning.no_ui, true);
+    assert.equal(second.planning.pending_changes, true);
+    const dir = join(project, "evidence", "design");
+    const notes = await Promise.all((await readdir(dir)).filter(f => f.startsWith("visual-review")).map(async f =>
+      JSON.parse(await readFile(join(dir, f), "utf8")).decision_summary));
+    assert.deepEqual(notes.sort(), ["누락된 항목 먼저", "중복 제외"].sort());
+    assert.equal((await call("design", "--confirm")).status, "confirmation_not_recorded");
+    await assert.rejects(stat(join(dir, "screen-prototype.html")), {code:"ENOENT"});
+    const verify = await call("verify");
+    assert.deepEqual(JSON.parse(await readFile(verify.receipt,"utf8")).planning, verify.planning);
+    assert.doesNotMatch(JSON.stringify(verify), /a=b=c|중복 제외/);
+  });
+});
+
+test("기존 시안에 변경한 요구를 다시 결속하거나 확인하지 않는다", async () => {
+  await withProject(makeProject, async project => {
+    const invoke = async (...args) => JSON.parse((await runGg(project, args)).stdout);
+    const start = await invoke("start", "--brief", "합성 행을 두 개로 변환");
+    assert.equal(start.requirements.next_question, null);
+    const design = await invoke("design", "--confirm");
+    assert.equal(design.status, "confirmation_not_recorded");
+    assert.equal((await invoke("design", "--confirm")).planning.review, "confirmed");
+    const old = await readFile(design.artifacts.visual_review, "utf8");
+    await writeFile(start.artifact, "합성 행을 세 개로 변환");
+    await invoke("design");
+    const result = await invoke("design", "--confirm");
+    assert.equal(result.planning.review, "stale");
+    assert.equal(result.status, "confirmation_not_recorded");
+    assert.equal(await readFile(design.artifacts.visual_review, "utf8"), old);
+    await writeFile(design.artifacts.prototype, "<main>세 개로 변환</main>");
+    assert.equal((await invoke("design","--confirm")).planning.review, "confirmed");
+  });
+});
+
+test("Node 내장 TypeScript 실행은 업무 시험만 확인한다", { skip: !process.features.typescript }, async () => {
+  await withProject(makeProject, async project => {
+    await rm(join(project,"app.test.js"));
+    await writeFile(join(project,"app.test.ts"), [
+      'import test from "node:test";', 'import assert from "node:assert/strict";',
+      'const total = (rows: number[]): number => rows.reduce((a, b) => a + b, 0);',
+      'test("synthetic sum", () => assert.equal(total([2, 3]), 5));'
+    ].join("\n"));
+    const result = await runGg(project, ["verify", "--run-tests"]);
+    assert.equal(result.code, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.test.counts.passed, 1);
+    assert.equal(out.test.status, "passed");
+    assert.equal(out.checker.status, "server_scan_required");
+    assert.equal(out.summary.typecheck, "TypeScript 타입 검사 미실행");
+  });
+});
+
+test("새 확인 기록은 공통 정책의 필드를 갖추고 1.0 기록은 재승인하지 않는다", async () => {
+  const schema = JSON.parse(await readFile(join(harnessRoot, "templates/visual-review-receipt.schema.json"), "utf8"));
+  const policy = await readFile(join(harnessRoot, "shared/policies/design-discovery.yaml"), "utf8");
+  const required = policy.match(/required_fields: \[([^\]]+)\]/)[1].split(", ");
+  await withProject(makeProject, async project => {
+    const invoke = async (...args) => {
+      const run = await runGg(project,args);
+      assert.equal(run.code, 0, run.stderr);
+      return JSON.parse(run.stdout);
+    };
+    await invoke("start", "--brief", "가상 제출 현황 화면");
+    const design = await invoke("design");
+    await invoke("design","--confirm");
+    const path = design.artifacts.visual_review;
+    const first = await readFile(path, "utf8");
+    const receipt = JSON.parse(first);
+    for (const key of required) {
+      assert.ok(schema.oneOf.find(v => v.properties.schema_version.const === "1.1").required.includes(key));
+      assert.ok(Object.hasOwn(receipt,key));
+    }
+    assert.deepEqual(receipt.reviewed_screens, ["screen-prototype.html"]);
+    await invoke("design","--confirm");
+    assert.equal(await readFile(path,"utf8"), first);
+    await writeFile(path, JSON.stringify({...receipt, review_kind:"cli_io_example"}));
+    assert.equal((await invoke("verify")).planning.review, "stale");
+    const legacy = JSON.stringify({ schema_version:"1.0", reviewed_at:receipt.reviewed_at,
+      review_kind:receipt.review_kind, artifact:receipt.artifact, outcome:"approved" });
+    await writeFile(path, legacy);
+    assert.equal((await invoke("design")).planning.review, "legacy");
+    assert.equal(await readFile(path,"utf8"),legacy);
+  });
+});
+
+test("Node 단일 프로필의 원문·허가되지 않은 시험 명령은 검증 자료에 담지 않는다", async () => {
+  const marker = "PRIVATE_SYNTHETIC_NODE_TEXT";
+  await withProject(makeProject, async project => {
+    await writeFile(join(project, "app.test.js"), "import test from 'node:test'; test('case', () => {console.error('" + marker + "'); throw Error('" + marker + "');});");
+    for (const blockedScript of [false,true]) {
+      if (blockedScript) await writeFile(join(project,"package.json"),JSON.stringify({scripts:{test:"echo " + marker}}));
+      const run = await runGg(project, ["verify", "--run-tests"]);
+      const out = JSON.parse(run.stdout);
+      const saved = await readFile(out.receipt, "utf8");
+      assert.equal(run.code, blockedScript ? 0 : 30);
+      assert.equal(out.test.status, blockedScript ? "blocked" : "failed");
+      assert.ok(out.test.reason);
+      assert.equal((run.stdout + run.stderr + saved).includes(marker), false);
+    }
   });
 });

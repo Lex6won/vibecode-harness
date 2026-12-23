@@ -21,9 +21,15 @@ harness_role:
     - "② 체커 게이트가 차단한 패키지 — 설치 경로는 gg package add 하나"
     - "③ 하네스 자체(훅·정책·lock·영수증)를 고치거나 끄는 일"
     - "④ 커밋 전 검증 실행과 의존성-영수증 대조"
+    - "⑤ 개인 PC 설치·휴대용 결과물의 외부 패키지·CDN 사용"
+  pc_delivery:
+    explicit_target: "gg init 또는 gg configure --target pc"
+    scope: "EXE, 설치형·휴대용 앱, 브라우저·편집기 확장, Office 추가 기능, 설치형 웹 앱 등"
+    rule: "표준 라이브러리·호스트 기본 API와 직접 구현한 로컬 코드만 허용. 제3자 코드 복사·내장, CDN 및 외부 패키지 금지."
+    enforcement: "프로젝트 패키지 게이트 20, build·verify 정책 위반 10, 연결된 Claude Code 실행 전 훅 2. build에서 완성 배포물은 미확인 안내, verify에서 내부 구성 검토까지 차단. 내장 바이너리와 외부 코드 위반은 두 단계 모두 차단."
   dev_zone_commit: "플랫폼 관리 실행기가 정본 프로젝트의 후보 트리에 정책·패키지 영수증·테스트·체커 결과를 결속한다. 검사 누락·오류는 보류한다."
   layers: [pre_tool_hook, commit_hook, ci_and_portal]
-  support_only: "패키지 대안 제시(alternatives[]) · 딸려 오는 것 알림 · 배포형(EXE) 안내 · 기획·설계·화면 시안 안내(advisories[]). 사용자 대신 고르지 않는다."
+  support_only: "패키지 대안 제시(alternatives[]) · 딸려 오는 것 알림 · 기획·설계·화면 시안 안내(advisories[]). 조건부 승인 또는 업무·보안 조건의 결정은 담당자가 한다. 명확한 단순 업무는 바로 구현한다."
 
 implementation_policy:
   allowed_languages:
@@ -38,7 +44,7 @@ implementation_policy:
     - csharp
     - rust
   runtime_rule: "프로젝트의 허용 런타임 버전은 institution-profile.yaml과 harness.lock에 고정한다."
-  package_rule: "새 PyPI·npm 패키지와 버전 변경은 gg package add 로만 한다 — 임시 폴더에서 풀고, 잠금 전체를 체커 게이트로 검사하고, 통과한 잠금 그대로 설치 스크립트를 끈 채 설치하고, 영수증을 남긴다. 직접 설치는 막는다."
+  package_rule: "PC용은 외부 패키지를 금지한다. 일반 프로젝트의 새 PyPI·npm 패키지와 버전 변경은 gg package add 로만 한다 — 임시 폴더에서 풀고, 잠금 전체를 체커 게이트로 검사하고, 통과한 잠금 그대로 설치 스크립트를 끈 채 설치하고, 영수증을 남긴다. 직접 설치는 막는다."
 
 operating_model:
   visible_commands:

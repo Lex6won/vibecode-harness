@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, parse, resolve, relative, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { pcPolicy, PC_RULE } from "../lib/pc-policy.mjs";
+import { trialResult } from "../lib/test-results.mjs";
+import { planningStatus, prepareDesign, startBrief } from "../lib/planning.mjs";
 import { CHECKER_STATUS_BY_VERDICT, MIN_CHECKER_VERSION, PACKAGE_EXIT_BY_STATUS, buildCheckerEvidence, checkerVersionSatisfies, decidePackageGate, parseCheckerVersion } from "../lib/checker-evidence.mjs";
 import { cleanupSupersededBundleFiles, installationState, verifyBundle } from "../lib/release-integrity.mjs";
 import {
@@ -19,7 +22,6 @@ import {
 } from "../lib/policy-engine.mjs";
 import {
   DEFAULT_APPROVED_REGISTRIES,
-  NPM_DECLARED_GROUPS,
   compareDependencyState,
   dependencyState,
   hashedRequirementsText,
@@ -199,7 +201,7 @@ function parseArgs(argv) {
   for (let index = 0; index < rest.length; index += 1) {
     const token = rest[index];
     if (!token.startsWith("--")) { options._.push(token); continue; }
-    const [name, inlineValue] = token.slice(2).split("=", 2);
+    const [name, inlineValue] = token.slice(2).split(/=(.*)/s, 2);
     if (inlineValue !== undefined) { options[name] = inlineValue; continue; }
     const next = rest[index + 1];
     if (next && !next.startsWith("--")) { options[name] = next; index += 1; }
@@ -221,15 +223,17 @@ function usage() {
   print(`바이브코드 하네스 실행기
 
 사용법:
-  node bin/gg.mjs init --project <폴더> [--tools codex|claude|claude-desktop|chatgpt-desktop|lovable|both|all|codex,claude] [--runtime gg_standard|python_internal|node_web|typescript_web|typescript_postgres] [--level L1|L2|L3] [--ci] [--allow-broad-scope]
+  node bin/gg.mjs init --project <폴더> [--target pc] [--tools codex|claude|claude-desktop|chatgpt-desktop|lovable|both|all|codex,claude] [--runtime gg_standard|python_internal|node_web|typescript_web|typescript_postgres] [--level L1|L2|L3] [--ci] [--allow-broad-scope]
       드라이브 루트·홈 디렉터리·저장소 여러 개를 품은 폴더는 거부합니다. 의도한 것이면 --allow-broad-scope 로 승인하고, 그 사실은 lock 에 남습니다.
   node bin/gg.mjs init --interactive
-  node bin/gg.mjs configure --project <folder> [--tools codex,claude,claude-desktop,chatgpt-desktop,lovable] [--remove codex,claude,claude-desktop,chatgpt-desktop,lovable]
+  node bin/gg.mjs configure --project <folder> [--target pc] [--tools codex,claude,claude-desktop,chatgpt-desktop,lovable] [--remove codex,claude,claude-desktop,chatgpt-desktop,lovable]
   node bin/gg.mjs update --project <폴더>
   node bin/gg.mjs migrate --project <폴더> --runtime gg_standard|python_internal|node_web|typescript_web|typescript_postgres [--level L1|L2|L3] [--force]
   node bin/gg.mjs doctor [--project <폴더>]
-  node bin/gg.mjs start --project <폴더> --brief <업무 설명>
-  node bin/gg.mjs design --project <폴더> [--no-ui] [--database yes|no] [--admin yes|no] [--external-api yes|no] [--confirm]
+  node bin/gg.mjs start --project <폴더> --brief <업무 목적> [--input <입력> --output <출력> --criteria <완료 기준> --security <보안 조건>]
+  node bin/gg.mjs start --project <폴더> --check
+  node bin/gg.mjs design --project <폴더> [--type compare|convert|summary|review|general] [--no-ui|--ui] [--database yes|no] [--admin yes|no] [--external-api yes|no]
+      시안을 확인한 뒤 같은 명령에 --confirm 또는 --request-changes <수정 의견>을 추가합니다.
   node bin/gg.mjs package check --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전>
       설치하지 않고 체커 판정만 봅니다(차단 20 · 판정 불가 41 · 조건부/통과 0).
   node bin/gg.mjs package add --project <폴더> --ecosystem npm|pypi --name <패키지> --version <정확한 버전> [--dev]
@@ -616,6 +620,10 @@ async function policyCheck(project, lock) {
   // lock.checker_evidence_sha256 · lock.claude_hook_sha256 — 모든 지문이 같은 규칙(없으면 실패)을 따른다.
   await digestCheck("checker_evidence_sha256", join(project, ".vibecode-harness", "lib", "checker-evidence.mjs"), "프로젝트의 체커 증적 구성 모듈 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "체커 증적 구성 모듈이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
   await digestCheck("dependency_state_sha256", join(project, ".vibecode-harness", "lib", "dependency-state.mjs"), "프로젝트의 의존성 상태 모듈 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "의존성 상태 모듈이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
+  if (!["pc","auto"].includes(lock.delivery_target)) failures.push("PC 배포 대상 설정을 확인할 수 없습니다. 승인된 하네스에서 gg update를 실행하세요.");
+  await digestCheck("pc_policy_sha256", join(project, ".vibecode-harness", "lib", "pc-policy.mjs"), "PC 배포 정책 모듈이 없습니다. gg update 로 갱신하세요.", "PC 배포 정책 모듈이 변경됐습니다.");
+  await digestCheck("test_results_sha256", join(project, ".vibecode-harness", "lib", "test-results.mjs"), "시험 집계 모듈이 없습니다. gg update 로 갱신하세요.", "시험 집계 모듈이 변경됐습니다.");
+  await digestCheck("planning_sha256", join(project, ".vibecode-harness", "lib", "planning.mjs"), "업무 설계 모듈이 없습니다. gg update 로 갱신하세요.", "업무 설계 모듈이 변경됐습니다.");
   if (lock.tools?.includes("claude-code")) {
     await digestCheck("claude_hook_sha256", join(project, ".vibecode-harness", "bin", "claude-pre-tool.mjs"), "Claude Code 훅 사본이 없습니다. 승인된 하네스를 다시 적용하세요.", "Claude Code 훅 사본이 변경되었습니다. 승인된 하네스를 다시 적용하세요.");
     // M1 — settings.json 은 지문 대상이 아니라서 훅 등록을 지워도 아무도 몰랐다. 현행 형식 항목(matcher 포함)이 있어야 한다.
@@ -702,9 +710,7 @@ async function policyCheck(project, lock) {
 }
 
 /**
- * 0.4.0 — 막지 않고 알리는 정책 항목. 하네스가 반드시 막는 것은 넷뿐이다(04a 0-1):
- * ① 승인 언어·런타임 밖 ② 체커 게이트가 차단한 패키지(설치 경로는 gg package add 하나) ③ 하네스 자체 변조
- * ④ 커밋 전 검증 실행·영수증 대조. 그 밖의 "있어야 할 것이 없다"는 안내다.
+ * 사용자 선택에 관한 안내. PC 배포 제한은 별도 정책 검사에서 집행한다.
  */
 async function policyAdvisories(project, lock) {
   const advisories = [];
@@ -755,7 +761,7 @@ function redactVerifyEvidence(value) {
 }
 
 async function writeReceipt(project, name, payload) {
-  if (name === "verify") payload = redactVerifyEvidence(payload);
+  if (name === "verify") payload = redactVerifyEvidence({ ...payload, summary: verificationSummary(payload) });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const path = join(project, "evidence", `${stamp}-${name}.json`);
   await writeJson(path, { schema_version: 1, created_at: new Date().toISOString(), ...payload });
@@ -763,6 +769,26 @@ async function writeReceipt(project, name, payload) {
 }
 
 const TEST_NOT_CONFIGURED = Object.freeze({ status: "not_configured", reason: "실행할 테스트 명령이 없습니다. L2 이상에서는 테스트를 추가해야 합니다." });
+
+function verificationSummary({ test, checker }) {
+  const labels = {
+    environment_error: "실행환경 오류", passed: "통과", failed: "실패", skipped: "생략", partial: "일부 생략",
+    not_configured: "미구성", confirmation_required: "미실행 · --run-tests 필요",
+    deferred: "미실행 · 커밋 훅에서 연기", blocked: "미실행 · 실행 조건 미충족",
+    unverified: "미확인 · 시험 결과와 종료 상태를 확인하세요"
+  };
+  const tests = (test?.axes ?? [test]).map(item => {
+    const prefix = item?.axis === "npm" ? "Node" : item?.axis === "pypi" ? "Python" : "업무 시험";
+    const label = item?.status === "unverified" && item.reason ? "미확인 · " + item.reason : labels[item?.status] ?? "미실행";
+    const n = item?.counts;
+    return prefix + " · " + label + (n ? " (통과 " + n.passed + ", 실패 " + n.failed + ", 생략 " + n.skipped + ", 오류 " + n.errors + ")" : "");
+  });
+  const security = {
+    server_scan_required: "로컬 체커 미실행 · 포털 점검 필요",
+    blocked: "체커 차단", incomplete: "체커 결과 미확인", review_required: "체커 결과 검토 필요"
+  };
+  return { tests, ...(test?.command?.includes("node --test") ? { typecheck: "TypeScript 타입 검사 미실행" } : {}), security: security[checker?.status] ?? "체커 미실행", release: "보안 승인 전 · 담당자 검토 필요" };
+}
 
 /**
  * 테스트를 아예 실행하지 않기로 하는 사전 판단 — 축과 무관하다.
@@ -790,15 +816,15 @@ async function runNodeTests(project, options) {
   if (!manifest.scripts?.test) return TEST_NOT_CONFIGURED;
   const declared = String(manifest.scripts.test).trim();
   if (declared !== "node --test") {
-    return { status: "blocked", command: declared, reason: "승인된 기본 테스트 명령은 'node --test'뿐입니다. 사용자 확인과 격리 실행 정책을 적용하기 전에는 임의 npm script를 실행하지 않습니다." };
+    return { status: "blocked", command: null, reason: "승인된 기본 테스트 명령은 'node --test'뿐입니다. 사용자 확인과 격리 실행 정책을 적용하기 전에는 임의 npm script를 실행하지 않습니다." };
   }
   if (!options["run-tests"]) {
     return { status: "confirmation_required", command: declared, reason: "테스트 실행은 프로젝트 코드를 실행합니다. 내용을 확인한 뒤 --run-tests로 명시 실행하세요." };
   }
   const testEnvironment = { ...process.env };
   delete testEnvironment.NODE_TEST_CONTEXT;
-  const result = await run(process.execPath, ["--test"], { cwd: project, env: testEnvironment });
-  return { status: result.code === 0 ? "passed" : "failed", command: declared, code: result.code, stderr: result.stderr.slice(-2000) };
+  const result = await run(process.execPath, ["--test", "--test-reporter=tap"], { cwd: project, env: testEnvironment });
+  return trialResult(result, declared, "node");
 }
 
 /**
@@ -829,23 +855,38 @@ async function runPythonTests(project, options, { allowTestsDir = false } = {}) 
   if (!options["run-tests"]) {
     return { status: "confirmation_required", command: "python -m pytest -q", reason: "테스트 실행은 프로젝트 코드를 실행합니다. 내용을 확인한 뒤 --run-tests로 명시 실행하세요." };
   }
-  const python = await pythonCommand();
-  if (!python) return { status: "blocked", reason: "Python 런타임을 찾을 수 없습니다. PyPI 축 테스트를 실행할 수 없습니다." };
-  const result = await run(python.command, ["-m", "pytest", "-q"], { cwd: project });
-  return { status: result.code === 0 ? "passed" : "failed", command: "python -m pytest -q", code: result.code, stderr: result.stderr.slice(-2000) };
+  const venv = join(project, ".venv");
+  const local = await lstat(venv).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+  const executionError = reason => ({ status: "environment_error", reason, environment: local ? "project_venv" : "unavailable" });
+  if (!local && await pathExists(join(project, "requirements.lock.txt"))) {
+    return executionError("잠긴 패키지의 프로젝트 .venv가 없습니다. 다른 Python으로 대신 실행하지 않았습니다.");
+  }
+  const python = local ? { command: projectVenv(project).python, source: "project_venv" } : await pythonCommand();
+  if (!python) return executionError("Python 런타임을 찾을 수 없습니다.");
+  if (local) {
+    // Never fall back to a different interpreter when a project environment exists.
+    // POSIX venv normally symlinks its interpreter. The environment itself must be local.
+    const scripts = await lstat(dirname(python.command)).catch(() => null);
+    const config = await lstat(join(venv, "pyvenv.cfg")).catch(() => null);
+    if (!local.isDirectory() || !scripts?.isDirectory() || !config?.isFile() || !(await pathExists(python.command))) {
+      return executionError("프로젝트 .venv가 불완전합니다. 다른 Python으로 대신 실행하지 않았습니다.");
+    }
+    const probe = await run(python.command, ["-I", "-c",
+      "import os, sys; sys.exit(0 if sys.prefix != sys.base_prefix and os.path.samefile(sys.prefix, sys.argv[1]) else 1)", venv],
+      { cwd: project });
+    if (probe.code !== 0) return executionError("프로젝트 .venv와 인터프리터가 일치하지 않습니다.");
+  }
+  const args = local ? ["-E", "-s", "-m", "pytest", "-q"] : ["-m", "pytest", "-q"];
+  const result = await run(python.command, args, { cwd: project });
+  return { ...trialResult(result, "python -m pytest -q", "python"), environment: python.source };
 }
 
-/** 단일 언어 트랙 — 축이 하나뿐이므로 먼저 설정된 쪽을 쓴다. */
+/** 단일 언어 트랙에서는 다른 언어의 시험을 대신 실행하지 않는다. */
 async function runProjectTests(project, lock, options) {
   const gate = testExecutionGate(lock, options);
   if (gate) return gate;
-  const node = await runNodeTests(project, options);
-  if (node.status !== "not_configured") return node;
-  if (["python_internal", "gg_standard"].includes(lock.runtime_profile)) {
-    const python = await runPythonTests(project, options, { allowTestsDir: true });
-    if (python.status !== "not_configured") return python;
-  }
-  return TEST_NOT_CONFIGURED;
+  if (lock.runtime_profile === "python_internal") return runPythonTests(project, options, { allowTestsDir: true });
+  return runNodeTests(project, options);
 }
 
 /**
@@ -856,23 +897,30 @@ async function runProjectTests(project, lock, options) {
  */
 async function runStandardTests(project, lock, options) {
   const gate = testExecutionGate(lock, options);
-  if (gate) return gate;
+  if (gate) return { ...gate, axes: ["npm", "pypi"].map(axis => ({ axis, ...gate })) };
   const axes = [
     { axis: "npm", ...(await runNodeTests(project, options)) },
     { axis: "pypi", ...(await runPythonTests(project, options, { allowTestsDir: false })) }
   ];
-  const recorded = axes.map(({ axis, status, command, code, reason }) => ({ axis, status, command: command || null, code: code ?? null, reason: reason ?? null }));
+  const recorded = axes.map(({ axis, status, command, code, reason, counts, environment }) =>
+    ({ axis, status, command: command || null, code: code ?? null, reason: reason ?? null, counts, environment }));
   const ran = axes.filter((item) => item.status !== "not_configured");
   if (ran.length === 0) return { ...TEST_NOT_CONFIGURED, axes: recorded };
   // 가장 나쁜 상태가 전체 상태다 — 한 축이 막히거나 실패하면 통과가 아니다.
-  const order = ["blocked", "failed", "confirmation_required", "deferred", "skipped", "not_configured", "passed"];
+  const order = ["failed", "environment_error", "blocked", "unverified", "confirmation_required", "deferred", "skipped", "partial", "not_configured", "passed"];
   const worst = ran.slice().sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))[0];
+  // Missing test command on a declared JS/TS project must not disappear behind a green pytest.
+  const missingNode = axes[0].status === "not_configured" && await pathExists(join(project, "package.json"));
+  const missingPython = axes[1].status === "not_configured" &&
+    (await pathExists(join(project, "requirements.txt")) || await pathExists(join(project, ".venv")));
+  if (worst.status === "passed" && (missingNode || missingPython)) {
+    return { status: "incomplete", axes: recorded, reason: "일부 프로젝트의 시험이 미구성입니다." };
+  }
   return {
     status: worst.status,
     reason: worst.reason,
     command: recorded.map((item) => `${item.axis}: ${item.command || item.status}`).join(" · "),
-    axes: recorded,
-    stderr: worst.stderr
+    axes: recorded
   };
 }
 
@@ -1002,6 +1050,13 @@ async function packagePreflight(project, receiptName, kind, subject, packages = 
   };
   const policyFailures = await policyCheck(project, lock);
   if (policyFailures.length) return stop("blocked", EXIT.POLICY_OR_RUNTIME, { policy_failures: policyFailures, reason: "정책 검사에 실패했습니다." });
+  // Local delivery policy takes precedence over checker approval and human
+  // overrides. Stop before package resolution, checker invocation or installation.
+  const pc = pcPolicy(project, lock, { requested: packages });
+  if (pc) return stop("blocked", EXIT.PACKAGE, {
+    reason: PC_RULE, installed: false, delivery_target: "pc", advisories: [pc.advisory],
+    policy_failures: pc.failures, alternatives: [{ kind: "builtin", note: PC_RULE }]
+  });
   const policy = await packagePolicy(project);
   for (const item of packages) {
     if (new Set((policy.denied?.[item.ecosystem] || []).map((entry) => entry.toLowerCase())).has(item.name.toLowerCase())) {
@@ -1083,9 +1138,9 @@ async function packageCheckCommand(options, project) {
     const scan = await scanPackageFolder(project, pre.lock, pre, folder);
     const decision = decidePackageGate({ report: scan.report, exitCode: scan.exitCode, expected: [requested] });
     const next = packageNextStep(decision, "check");
-    const checkContext = { subject: { requested }, ecosystem: requested.ecosystem, extraDeclared: [requested.name] };
+    const checkContext = { subject: { requested }, ecosystem: requested.ecosystem };
     const alternatives = decision.status === "blocked" ? await packageAlternatives(project, checkContext, decision) : [];
-    const advisories = await packageAdvisories(project, checkContext, decision);
+    const advisories = packageAdvisories(checkContext, decision);
     const receipt = await writeReceipt(project, "package-check", {
       kind: "package_check", status: decision.status, reason: decision.reason, ...subject, alternatives,
       checker: scan.checker, report_sha256: scan.reportSha256,
@@ -1196,7 +1251,7 @@ async function stopUnlessInstallable(context, decision) {
   const reviewApproved = decision.status === "review_required" && Boolean(human.approveReview);
   if (decision.status === "passed" || reviewApproved) return null;
   const alternatives = decision.status === "blocked" ? await packageAlternatives(project, context, decision) : [];
-  const advisories = await packageAdvisories(project, context, decision);
+  const advisories = packageAdvisories(context, decision);
   const receipt = await writeReceipt(project, receiptName, {
     kind, status: decision.status, reason: decision.reason, ...subject,
     resolved, incoming, checker: scan.checker, report_sha256: scan.reportSha256,
@@ -1209,34 +1264,11 @@ async function stopUnlessInstallable(context, decision) {
   return receipt;
 }
 
-/** 패키지 설치 직전·직후의 안내 — 배포형(EXE) 프로젝트, 설치 스크립트를 끈 패키지. 판정이 아니다. */
-async function packageAdvisories(project, context, decision) {
+function packageAdvisories(context, decision) {
   const advisories = [];
-  const distributable = await distributableKind(project, context.extraDeclared || []);
-  if (distributable) advisories.push(`안내: 배포형 프로그램(${distributable})을 만드는 프로젝트입니다. 배포 파일에 패키지가 통째로 들어가므로 패키지 하나하나가 배포물의 위험이 됩니다. 가능하면 패키지 없이 직접 구현하고 꼭 필요한 것만 넣으세요. 판단은 사용자가 합니다.`);
   const scripts = context.incoming?.install_scripts || [];
   if (scripts.length && decision.status !== "blocked") advisories.push(`안내: 설치 스크립트가 있는 패키지(${scripts.slice(0, 5).join(", ")})는 스크립트를 끈 채 설치합니다. 동작에 꼭 필요하면 사람이 내용을 확인한 뒤 --allow-scripts <이름> 으로 다시 실행하세요.`);
   return advisories;
-}
-
-const DISTRIBUTABLE_NPM = Object.freeze(["electron", "electron-builder", "electron-forge", "@electron-forge/cli", "pkg", "@yao-pkg/pkg", "nexe", "@tauri-apps/cli", "@tauri-apps/api", "nw", "nw-builder"]);
-const DISTRIBUTABLE_PYPI = Object.freeze(["pyinstaller", "cx-freeze", "nuitka", "py2exe", "briefcase"]);
-
-/** 배포형(EXE) 프로젝트인가 — 안내를 띄우는 조건일 뿐 판정이 아니다(04a 0-2). */
-async function distributableKind(project, extraDeclared = []) {
-  const names = new Set(extraDeclared.map((item) => String(item).toLowerCase()));
-  try {
-    const manifest = await readJson(join(project, "package.json"));
-    for (const group of NPM_DECLARED_GROUPS) for (const name of Object.keys(manifest[group] || {})) names.add(name.toLowerCase());
-  } catch { /* package.json 이 없으면 npm 쪽 신호는 없다 */ }
-  for (const filename of ["requirements.txt", "requirements-dev.txt"]) {
-    const text = await readTextOrNull(join(project, filename));
-    for (const item of text ? parseRequirements(text) : []) if (item.normalized) names.add(item.normalized);
-  }
-  const pyproject = await readTextOrNull(join(project, "pyproject.toml"));
-  if (pyproject) for (const name of DISTRIBUTABLE_PYPI) if (new RegExp(`["']${name.replace("-", "[-_.]?")}`, "i").test(pyproject)) names.add(name);
-  const hit = [...DISTRIBUTABLE_NPM, ...DISTRIBUTABLE_PYPI].find((name) => names.has(name) || names.has(normalizePypiName(name)));
-  return hit || null;
 }
 
 /**
@@ -1295,7 +1327,7 @@ async function finishInstalled(context, decision, install, files) {
     gate: decision.gate, block_reasons: decision.block_reasons, conditional_criteria: decision.conditional_criteria,
     install, approvals: approvalsFrom(human)
   });
-  const advisories = await packageAdvisories(project, context, decision);
+  const advisories = packageAdvisories(context, decision);
   print({ status: "installed", gate_status: decision.status, reason: decision.reason, ...subject, installed: true, incoming, conditional_criteria: decision.conditional_criteria, install, approvals: approvalsFrom(human), advisories, receipt, next: "설치를 마쳤습니다. 의존성 파일과 영수증(evidence/)을 함께 커밋하세요." });
 }
 
@@ -1474,7 +1506,7 @@ async function packageAddCommand(options, project) {
     return;
   }
   const work = await mkdtemp(join(tmpdir(), "gg-package-add-"));
-  const context = { project, requested, human, dev, pre, work, subject, registries: await approvedRegistries(project), receiptName: "package-add", kind: "package_add", extraDeclared: [requested.name] };
+  const context = { project, requested, human, dev, pre, work, subject, registries: await approvedRegistries(project), receiptName: "package-add", kind: "package_add" };
   try {
     if (requested.ecosystem === "npm") await addNpm(context);
     else await addPypi(context);
@@ -1745,6 +1777,9 @@ async function installHarnessFiles(project) {
   await cp(POLICY_ENGINE_PATH, join(harnessDir, "lib", "policy-engine.mjs"));
   await cp(CHECKER_EVIDENCE_PATH, join(harnessDir, "lib", "checker-evidence.mjs"));
   await cp(DEPENDENCY_STATE_PATH, join(harnessDir, "lib", "dependency-state.mjs"));
+  await cp(join(HARNESS_ROOT, "lib", "pc-policy.mjs"), join(harnessDir, "lib", "pc-policy.mjs"));
+  await cp(join(HARNESS_ROOT, "lib", "test-results.mjs"), join(harnessDir, "lib", "test-results.mjs"));
+  await cp(join(HARNESS_ROOT, "lib", "planning.mjs"), join(harnessDir, "lib", "planning.mjs"));
   return harnessDir;
 }
 
@@ -1770,6 +1805,9 @@ async function harnessFileDigests(harnessDir) {
     policy_engine_sha256: await sha256(join(harnessDir, "lib", "policy-engine.mjs")),
     checker_evidence_sha256: await sha256(join(harnessDir, "lib", "checker-evidence.mjs")),
     dependency_state_sha256: await sha256(join(harnessDir, "lib", "dependency-state.mjs")),
+    pc_policy_sha256: await sha256(join(harnessDir, "lib", "pc-policy.mjs")),
+    test_results_sha256: await sha256(join(harnessDir, "lib", "test-results.mjs")),
+    planning_sha256: await sha256(join(harnessDir, "lib", "planning.mjs")),
     claude_hook_sha256: await sha256(join(harnessDir, "bin", "claude-pre-tool.mjs"))
   };
 }
@@ -1777,6 +1815,7 @@ async function harnessFileDigests(harnessDir) {
 async function initCommand(options) {
   const project = projectPath(options);
   const tools = selectedTools(options.tools || "both");
+  if (options.target !== undefined && options.target !== "pc") throw new Error("설치·휴대용 프로그램은 --target pc를 사용하세요.");
   const requestedRuntime = options.runtime || "gg_standard";
   const runtime = requestedRuntime === "typescript_supabase" ? "typescript_postgres" : requestedRuntime;
   const level = options.level || "L2";
@@ -1805,6 +1844,7 @@ async function initCommand(options) {
     schema_version: 3,
     harness_version: HARNESS_VERSION,
     project_id: randomUUID(),
+    delivery_target: options.target ?? "auto",
     created_at: new Date().toISOString(),
     level,
     runtime_profile: runtime,
@@ -1900,7 +1940,7 @@ async function initCommand(options) {
   }
   await writeJson(lockPath, lock);
   await writeReceipt(project, "init", { kind: "harness_init", runtime, tools: lock.tools, level, git_hook: hook, ci, claude_settings: claudeSettingsStatus, guidance_adapters: guidanceAdapters, broad_scope_override: broadScopeOverride });
-  print({ status: "initialized", project, runtime, tools: lock.tools, level, git_hook: hook, ci, claude_settings: claudeSettingsStatus, guidance_adapters: guidanceAdapters, broad_scope_override: broadScopeOverride, next: "gg doctor --project <프로젝트 폴더>" });
+  print({ status: "initialized", project, runtime, delivery_target: lock.delivery_target, tools: lock.tools, level, git_hook: hook, ci, claude_settings: claudeSettingsStatus, guidance_adapters: guidanceAdapters, broad_scope_override: broadScopeOverride, next: "gg doctor --project <프로젝트 폴더>" });
 }
 
 /**
@@ -1968,6 +2008,7 @@ async function migrateCommand(options) {
   await refreshManagedGuidance(project, lock);
   const migrated = {
     ...lock,
+    delivery_target: lock.delivery_target ?? "auto",
     level,
     runtime_profile: runtime,
     policy_profile: toProfile,
@@ -2103,6 +2144,7 @@ async function updateCommand(options) {
   // 47차 — 계약 표식도 함께 올린다(구 lock 의 pending_upstream_machine_verdict → gate_v1).
   const updated = {
     ...lock, ...after,
+    delivery_target: lock.delivery_target ?? "auto",
     // L8 — runtime 과 어긋난 policy_profile 은 update 가 복구한다(migrate 는 같은 트랙이면 unchanged 로 끝난다).
     policy_profile: policyProfileForRuntime(lock.runtime_profile),
     allowed_languages: getPolicyProfile(policyProfileForRuntime(lock.runtime_profile))?.allowed_languages || lock.allowed_languages,
@@ -2138,7 +2180,9 @@ async function configureCommand(options) {
   const project = projectPath(options);
   const lockRecord = await getLock(project);
   const lock = lockRecord.value;
-  if (!options.tools && !options.remove) throw new Error("configure requires --tools or --remove.");
+  if (options.target !== undefined && options.target !== "pc") throw new Error("PC 대상 지정을 해제할 수 없습니다.");
+  if (!options.tools && !options.remove && !options.target) throw new Error("configure requires --tools, --remove or --target pc.");
+  if (options.target === "pc") lock.delivery_target = "pc";
 
   const current = new Set(lock.tools || []);
   const desired = options.tools ? new Set(selectedTools(options.tools)) : new Set(current);
@@ -2237,8 +2281,8 @@ async function configureCommand(options) {
   lock.tools = [...desired];
   lock.updated_at = new Date().toISOString();
   await writeJson(lockRecord.path, lock);
-  const receipt = await writeReceipt(project, "configure", { kind: "harness_configure", tools: lock.tools, changes });
-  print({ status: "configured", project, tools: lock.tools, changes, receipt, next: "gg doctor --project <project-folder>" });
+  const receipt = await writeReceipt(project, "configure", { kind: "harness_configure", delivery_target: lock.delivery_target, tools: lock.tools, changes });
+  print({ status: "configured", project, delivery_target: lock.delivery_target, tools: lock.tools, changes, receipt, next: "gg doctor --project <project-folder>" });
 }
 
 async function doctorCommand(options) {
@@ -2342,111 +2386,70 @@ async function doctorCommand(options) {
 
 async function startCommand(options) {
   const project = projectPath(options);
-  await getLock(project);
-  if (!options.brief || options.brief === true) throw new Error("--brief에 업무 설명을 입력하세요.");
-  const sensitive = sensitiveTextFindings(options.brief);
-  if (sensitive.length) throw new Error(`업무 설명에 개인정보 또는 비밀값으로 보이는 내용이 있습니다: ${sensitive.join(", ")}. 실제 값 대신 범주형 설명을 입력하세요.`);
-  const path = join(project, "evidence", "feature-brief.md");
-  if (await pathExists(path)) throw new Error("이미 feature-brief.md가 있습니다. 기존 요구사항을 덮어쓰지 않습니다.");
-  await writeFile(path, `# 업무 기능 요약\n\n${options.brief}\n\n## 합의한 내용\n\n- 필요한 결과와 완료 기준\n- 합성 입력과 기대 출력\n- 선택한 방법과 미결 질문\n- 최근 테스트·점검 참조\n\n이미 답한 항목은 요약한다. 결정에 영향을 주는 빈칸만 하나씩 묻는다.\n`, "utf8");
-  print({ status: "created", artifact: path, next: "gg design --project <프로젝트 폴더>" });
+  const { value: lock } = await getLock(project);
+  const brief = await startBrief(project, options, sensitiveTextFindings);
+  const pc = pcPolicy(project, lock, { identifyOnly: true });
+  print(pc ? { ...brief, delivery_target: "pc", advisories: [PC_RULE] } : brief);
 }
 
 async function designCommand(options) {
   const project = projectPath(options);
-  const lock = (await getLock(project)).value;
-  const brief = join(project, "evidence", "feature-brief.md");
-  if (!(await pathExists(brief))) throw new Error("먼저 gg start로 업무 설명과 질문을 기록하세요.");
-  const designDir = join(project, "evidence", "design");
-  await mkdir(designDir, { recursive: true });
-  if (options["no-ui"]) {
-    const scenario = join(designDir, "input-output.md");
-    if (!(await pathExists(scenario))) {
-      await writeFile(scenario, "# 업무 입출력 예시\n\n공개·합성 입력과 기대 결과, 오류가 난 행의 처리, 완료 기준을 기록하세요.\n", "utf8");
-    }
-    await writeJson(join(designDir, "design-decision.json"), {
-      schema_version: 1, project_id: lock.project_id, visual_interface: "no_visual_interface",
-      database: yesNoOption(options, "database"), admin: yesNoOption(options, "admin"),
-      external_api: yesNoOption(options, "external-api"), created_at: new Date().toISOString()
-    });
-    print({ status: "design_artifacts_ready", scenario, next: "합성 입력과 기대 결과로 업무 테스트를 작성하세요." });
-    return;
-  }
-  const artifacts = {
-    screen_map: join(designDir, "screen-map.md"),
-    function_spec: join(designDir, "screen-function-spec.md"),
-    data_admin_decision: join(designDir, "data-and-admin-decision.md"),
-    prototype: join(designDir, "screen-prototype.html"),
-    decision: join(designDir, "design-decision.json"),
-    visual_review: join(designDir, "visual-review-receipt.json")
-  };
-  const contents = {
-    screen_map: "# 화면 목록\n\n- 시작 화면\n- 핵심 업무 화면\n- 결과 또는 저장 화면\n- 관리자 화면: 필요할 때만 추가\n",
-    function_spec: "# 화면 기능 명세\n\n각 화면에서 사용자가 입력하는 것, 클릭하는 것, 확인하는 결과를 적습니다.\n",
-    data_admin_decision: "# 데이터·관리자 판단\n\n- 브라우저를 닫은 뒤에도 결과를 다시 찾아야 하나요?\n- 여러 사람이 같은 자료를 확인·수정하나요?\n- 한 사람이 처리 현황과 오류를 확인해야 하나요?\n\n답변에 따라 DB와 관리자 화면 필요 여부를 결정합니다.\n"
-  };
-  for (const [name, path] of Object.entries(artifacts)) {
-    if (contents[name] && !(await pathExists(path))) await writeFile(path, contents[name], "utf8");
-  }
-  if (!(await pathExists(artifacts.prototype))) {
-    await writeFile(artifacts.prototype, `<!doctype html><html lang="ko"><meta charset="utf-8"><title>업무 화면 시안</title><style>body{font-family:system-ui,sans-serif;margin:48px;line-height:1.6;color:#10213d}main{max-width:900px}section{border:1px solid #cbd7ed;border-radius:8px;padding:24px;margin-top:20px}button{background:#476dc0;color:#fff;border:0;border-radius:6px;padding:12px 18px;font-weight:700}</style><main><h1>업무 도구 화면 시안</h1><p>사용자가 먼저 확인할 핵심 업무와 결과를 이 화면에서 정리합니다.</p><section><h2>시작</h2><p>사용자가 필요한 업무를 선택하고 필요한 정보를 입력합니다.</p><button type="button">업무 시작</button></section><section><h2>결과 확인</h2><p>처리 결과와 다음 행동을 한눈에 확인합니다.</p></section></main></html>`, "utf8");
-  }
-  const decision = {
-    schema_version: 1,
-    project_id: lock.project_id,
-    created_at: new Date().toISOString(),
-    database: yesNoOption(options, "database"),
-    admin: yesNoOption(options, "admin"),
-    external_api: yesNoOption(options, "external-api"),
-    visual_interface: "html_prototype"
-  };
-  await writeJson(artifacts.decision, decision);
-  if (options.confirm) {
-    await writeJson(artifacts.visual_review, { schema_version: 1, review_kind: "html_prototype", reviewed_at: new Date().toISOString(), project_id: lock.project_id, prototype: relative(project, artifacts.prototype), decision });
-  }
-  print({ status: options.confirm ? "design_confirmed" : "design_artifacts_ready", artifacts, next: options.confirm ? "gg build --project <프로젝트 폴더>" : "screen-prototype.html을 확인한 뒤 gg design --confirm을 실행하세요." });
+  const { value: lock } = await getLock(project);
+  print(await prepareDesign(project, lock, options, sensitiveTextFindings, yesNoOption));
 }
 
-/**
- * 기획·설계 안내(0.4.0 — 차단 조건이 아니다).
- *
- * 예전에는 L2 이상에서 이 세 파일이 없으면 build·verify 가 exit 10 으로 막았다. 그런데 파일이 **있기만** 하면
- * 통과했으므로 막는 것은 '시안을 확인했는가'가 아니라 '파일을 만들었는가'였다. 하네스는 판정하지 않는다 —
- * 시안 확인은 사람과 AI 도구 사이의 지침으로 남기고, 여기서는 빠진 것을 알려만 준다(advisories).
- */
-async function designAdvisories(project, lock) {
-  if (lock.level === "L1") return [];
-  const designDir = join(project, "evidence", "design");
-  const advisories = [];
-  if (!(await pathExists(join(project, "evidence", "feature-brief.md")))) advisories.push("안내: 업무 요약이 없습니다. gg start --brief \"<업무 설명>\" 으로 누가·무엇을·왜를 먼저 적어 두세요.");
-  if (!(await pathExists(join(designDir, "design-decision.json")))) advisories.push("안내: DB·관리자·외부 연계 판단 기록이 없습니다. gg design 으로 업무 질문에 답해 두세요.");
-  const decision = await readJson(join(designDir, "design-decision.json")).catch(() => null);
-  if (decision?.visual_interface !== "no_visual_interface" && !(await pathExists(join(designDir, "visual-review-receipt.json")))) advisories.push("안내: 화면이 있는 업무 도구는 핵심 화면 시안을 사용자에게 확인받으세요. HTML 화면 시안을 확인한 뒤 gg design --confirm 으로 기록합니다.");
-  return advisories;
+function designAdvisories(planning, lock) {
+  const messages = [];
+  if (planning.review === "invalid") return ["업무 기록을 읽을 수 없습니다. 원본을 보존하고 형식을 확인하세요."];
+  if (planning.review === "legacy") messages.push("이전 형식의 시안 기록을 보존했습니다. 현재 시안 확인 여부는 미확인입니다.");
+  if (planning.requirements.unresolved?.length) messages.push("미확인 항목은 담당자에게 문의하세요. 공개·합성 자료로만 진행하세요.");
+  if (planning.pending_changes) messages.push("시안 수정 요청이 남아 있습니다.");
+  if (planning.review === "stale" || planning.review === "missing_artifact") {
+    messages.push("업무 내용·시안·설계 결정과 확인 기록이 일치하지 않습니다. 현재 파일을 다시 확인하세요.");
+  }
+  if (lock.level === "L1") return messages;
+  if (!planning.has_brief) messages.push("안내: 업무 요약이 없습니다. gg start --brief 로 목적을 기록하세요.");
+  else if (planning.requirements.next_question) messages.push(planning.requirements.next_question);
+  if (planning.has_decision && !planning.no_ui && !planning.requirements.next_question && !planning.requirements.unresolved.length && planning.review === "unconfirmed") {
+    messages.push("안내: 새 업무 흐름이나 중요 화면의 확인이 필요한 경우 담당자가 시안을 보고 gg design --confirm 으로 기록할 수 있습니다.");
+  }
+  return messages;
 }
 
 async function buildCommand(options) {
   const project = projectPath(options);
   const lock = (await getLock(project)).value;
   const failures = await policyCheck(project, lock);
-  const advisories = [...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
-  const receipt = await writeReceipt(project, "build-check", { kind: "build_check", status: failures.length ? "failed" : "passed", failures, advisories });
-  print({ status: failures.length ? "blocked" : "ready", failures, advisories, receipt });
+  const pc = pcPolicy(project, lock, { sourceOnly: true });
+  if (pc) failures.push(...pc.failures);
+  const planning = await planningStatus(project, lock);
+  const advisories = [...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...designAdvisories(planning, lock)];
+  if (pc) advisories.push(pc.advisory);
+  const artifactReview = pc?.pending_artifacts ? { status: "unverified", count: pc.pending_artifacts.length } : undefined;
+  if (artifactReview) advisories.push(`완성 배포물 ${artifactReview.count}개는 내부 구성 및 출처 확인이 남았습니다. 소스 개발은 계속할 수 있으며 gg verify에서 차단합니다.`);
+  const receipt = await writeReceipt(project, "build-check", { kind: "build_check", status: failures.length ? "failed" : "passed", failures, advisories, planning, artifact_review: artifactReview });
+  print({ status: failures.length ? "blocked" : "ready", scope: "개발 정책 확인", planning, failures, advisories, artifact_review: artifactReview, receipt });
   if (failures.length) process.exitCode = EXIT.POLICY_OR_RUNTIME;
 }
 
 /** 시험 결과 중 '실패'가 아닌 것(실행 안 함·미구성·승인 안 된 명령)은 안내로 알린다(04a 0-1). 실패만 막는다(30). */
 function testFailed(test) {
-  return test.status === "failed" || (Array.isArray(test.axes) && test.axes.some((axis) => axis.status === "failed"));
+  // Keep exit 30 for nonzero exits (including pytest 5), without labelling 0 tests a failed assertion.
+  return (test.axes ?? [test]).some(axis => ["failed", "environment_error"].includes(axis.status) ||
+    (axis.status === "unverified" && (axis.code !== 0 || axis.counts?.errors > 0)) ||
+    (typeof axis.code === "number" && axis.code !== 0));
 }
 
 function testAdvisories(test, lock) {
   const out = [];
   const pending = Array.isArray(test.axes) ? test.axes.filter((axis) => axis.status !== "passed" && axis.status !== "not_configured" && axis.status !== "failed") : [];
   const describe = (status, reason) => {
+    if (status === "incomplete") return "안내: " + reason;
     if (status === "confirmation_required") return "안내: 시험을 실행하지 않았습니다. 시험은 프로젝트 코드를 실행하므로 내용을 확인한 뒤 --run-tests 로 명시해 실행하세요.";
     if (status === "deferred") return "안내: 커밋 훅에서는 시험을 돌리지 않습니다. CI 또는 gg verify --run-tests 로 확인하세요.";
-    if (status === "skipped") return "안내: 사용자 요청으로 시험을 생략했습니다.";
+    if (status === "skipped" || status === "partial") return "안내: 생략한 시험의 사유와 범위를 확인하세요.";
+    if (status === "environment_error") return "시험 실행환경 오류: " + reason;
+    if (status === "unverified") return "안내: " + (reason || "실행 결과에서 시험 통과 건수를 확인할 수 없습니다.");
     if (status === "blocked") return `안내: 시험을 실행하지 않았습니다 — ${reason || "사유 미기재"}`;
     return null;
   };
@@ -2491,13 +2494,13 @@ async function dependencyReceiptCheck(project) {
 async function verifyCommand(options) {
   const project = projectPath(options);
   if (!(await pathExists(join(project, ".vibecode-harness", "harness.lock.json")))) {
-    print({ status: "not_initialized", project, reason: "선택한 폴더에 프로젝트 정책 lock이 없어 검사 범위를 확인할 수 없습니다.",
+    print({ status: "not_initialized", summary: verificationSummary({}), project, reason: "선택한 폴더에 프로젝트 정책 lock이 없어 검사 범위를 확인할 수 없습니다.",
       next: "관리 중인 서비스는 gg verify --project <해당 서비스 루트>로 실행하세요. 신규 등록은 그 서비스 루트에서만 gg init을 사용하세요. 별도로 관리하는 도구 저장소는 자체 시험 절차를 사용하세요." });
     process.exitCode = EXIT.CHECKER_INCOMPLETE;
     return;
   }
   if (process.env.GG_VERIFY_RUNNING === "1") {
-    print({ status: "incomplete", reason: "중복 verify 호출을 중단했습니다. 상위 검사의 결과를 확인하세요." });
+    print({ status: "incomplete", summary: verificationSummary({}), reason: "중복 verify 호출을 중단했습니다. 상위 검사의 결과를 확인하세요." });
     process.exitCode = EXIT.CHECKER_INCOMPLETE;
     return;
   }
@@ -2505,15 +2508,18 @@ async function verifyCommand(options) {
   const lock = (await getLock(project)).value;
   // 깔린 판 알림(04a 6절) — 출력 맨 위.
   const versions = await harnessVersions(lock);
-  const out = (fields) => print(redactVerifyEvidence({ harness_versions: versions, ...fields }));
-  // 하네스가 막는 것은 넷뿐이다(04a 0-1). ① 언어·런타임 위반과 ③ 하네스 변조는 policyCheck(10), ④ 의존성 영수증은 20,
-  // 시험 실패는 30(현재 동작 유지 — 사용자 확인 대기), 그 밖은 전부 advisories 다. ② 패키지 차단은 gg package add 가 막고 ④가 확인한다.
+  const planning = await planningStatus(project, lock);
+  const out = (fields) => print(redactVerifyEvidence({ harness_versions: versions, summary: verificationSummary(fields), planning, ...fields }));
+  // 실행 전에 정책과 PC 배포 조건(10), 의존성 영수증(20)을 확인한다.
   const policyFailures = await policyCheck(project, lock);
-  const advisories = [...(versions.notice ? [versions.notice] : []), ...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...await designAdvisories(project, lock)];
-  const distributable = await distributableKind(project);
-  if (distributable) advisories.push(`안내: 배포형 프로그램(${distributable})을 만드는 프로젝트입니다. 배포 파일에 패키지가 통째로 들어가므로 패키지 하나하나가 배포물의 위험이 됩니다. 가능하면 패키지 없이 직접 구현하고 꼭 필요한 것만 넣으세요. 판단은 사용자가 합니다.`);
+  const advisories = [...(versions.notice ? [versions.notice] : []), ...await runtimeCheck(lock), ...await policyAdvisories(project, lock), ...designAdvisories(planning, lock)];
+  const pc = pcPolicy(project, lock);
+  if (pc) {
+    advisories.push(pc.advisory);
+    policyFailures.push(...pc.failures);
+  }
   if (policyFailures.length) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "blocked", harness_versions: versions, policy_failures: policyFailures, advisories });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", planning, status: "blocked", harness_versions: versions, policy_failures: policyFailures, advisories });
     out({ status: "blocked", policy_failures: policyFailures, advisories, receipt });
     process.exitCode = EXIT.POLICY_OR_RUNTIME;
     return;
@@ -2522,7 +2528,7 @@ async function verifyCommand(options) {
   if (dependencies.advisory) advisories.push(dependencies.advisory);
   if (dependencies.human_approvals.length) advisories.push(`안내: 사람 승인으로 설치·기준 처리된 항목이 ${dependencies.human_approvals.length}건 있습니다(dependency_receipts.human_approvals). 배포 전 검토에서 확인하세요.`);
   if (dependencies.blocking) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "dependency_unreceipted", harness_versions: versions, dependency_receipts: dependencies, advisories });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", planning, status: "dependency_unreceipted", harness_versions: versions, dependency_receipts: dependencies, advisories });
     out({ status: "blocked", reason: dependencies.reason, dependency_receipts: dependencies, advisories, receipt, next: "의존성은 gg package add 로만 바꿉니다. 기존 프로젝트는 gg package baseline 으로 기준 영수증을 먼저 만드세요." });
     process.exitCode = EXIT.PACKAGE;
     return;
@@ -2532,7 +2538,7 @@ async function verifyCommand(options) {
     : await runProjectTests(project, lock, options);
   advisories.push(...testAdvisories(test, lock));
   if (testFailed(test)) {
-    const receipt = await writeReceipt(project, "verify", { kind: "verify", status: "test_failed", harness_versions: versions, test, dependency_receipts: dependencies, advisories });
+    const receipt = await writeReceipt(project, "verify", { kind: "verify", planning, status: "test_failed", harness_versions: versions, test, dependency_receipts: dependencies, advisories });
     out({ status: "blocked", test, dependency_receipts: dependencies, advisories, receipt });
     process.exitCode = EXIT.TEST;
     return;
@@ -2543,7 +2549,7 @@ async function verifyCommand(options) {
       reason: "Local language and project-policy checks passed. Request the final security scan from the portal after development is complete."
     };
     const receipt = await writeReceipt(project, "verify", {
-      kind: "verify",
+      kind: "verify", planning,
       status: "ready_for_portal_scan",
       harness_versions: versions,
       test,
@@ -2557,7 +2563,7 @@ async function verifyCommand(options) {
   }
   const checker = options["skip-checker"] ? { status: "incomplete", reason: "체커를 생략했습니다. 보안 검증을 통과한 것으로 처리하지 않습니다." } : await runChecker(project, lock);
   const status = checker.status === "blocked" ? "blocked" : checker.status === "incomplete" ? "incomplete" : "review_required";
-  const receipt = await writeReceipt(project, "verify", { kind: "verify", status, harness_versions: versions, test, checker, dependency_receipts: dependencies, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible", advisories });
+  const receipt = await writeReceipt(project, "verify", { kind: "verify", planning, status, harness_versions: versions, test, checker, dependency_receipts: dependencies, final_release_decision: checker.status === "review_required" ? "checker_review_required" : "not_eligible", advisories });
   out({ status, test, checker, dependency_receipts: dependencies, advisories, receipt, next: status === "review_required" ? "커밋은 가능하지만, 배포·이관은 사람 검토와 gg release 확인이 필요합니다." : "오류를 해결한 뒤 다시 gg verify를 실행하세요." });
   if (checker.status === "blocked") process.exitCode = EXIT.CHECKER_BLOCK;
   if (checker.status === "incomplete") process.exitCode = EXIT.CHECKER_INCOMPLETE;

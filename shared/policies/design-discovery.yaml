@@ -42,7 +42,7 @@ design_discovery:
 
   visual_review_guidance:
     enforcement: advisory
-    rule: "안내: 핵심 화면의 시안 또는 실행 가능한 HTML 프로토타입을 사용자에게 먼저 확인받고, DB·관리자·외부 연계가 포함된 구현은 그 뒤에 시작한다. UI가 없는 자동화는 no_visual_interface 와 입출력 예시·CLI 시나리오를 기록한다."
+    rule: "신규 핵심 화면 또는 업무 흐름이 크게 달라질 때 시안을 활용한다. 단순 수정이나 명확한 자동화는 곧바로 진행하며 입출력 예시는 필요할 때만 기록한다. 저장·공유·권한·외부 전송이 새로 생기면 해당 영향만 설명하고 확인한다."
     harness_behavior: "gg verify·gg build 는 이 기록이 없어도 막지 않는다. 빠진 기록은 출력의 advisories 로 알린다(0.4.0). 지침은 AGENTS.md·CLAUDE.md 에 남는다."
     minimum_screens:
       - entry_or_home

@@ -18,3 +18,5 @@ enforcement point:
 Future Harness Manager versions may offer an optional signed Claude Desktop
 extension for guided policy checks. It must not be treated as a general file
 write interception mechanism.
+
+For PC installations, portable apps and extensions, select --target pc on the service project. Use only standard libraries, host APIs and code you write locally. Do not add third-party packages, CDN assets or copied libraries. Check with gg verify before sharing.

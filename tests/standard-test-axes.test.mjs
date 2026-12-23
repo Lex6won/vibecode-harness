@@ -98,9 +98,9 @@ const PYTEST_SOURCE = (passes) => `def test_pypi_axis():
  * @param {boolean} shape.pythonMarker  Python 프로젝트 선언 파일
  * @param {boolean} shape.testsDir    tests/ 폴더 (어느 축의 것인지 말해주지 않는다)
  */
-async function makeProject(shape, env) {
+async function makeProject(shape, env, runtime = "gg_standard") {
   const project = await mkdtemp(join(tmpdir(), "vibecode-harness-axes-"));
-  const init = await runGg(project, ["init", "--tools", "both", "--runtime", "gg_standard", "--level", "L1"], env);
+  const init = await runGg(project, ["init", "--tools", "both", "--runtime", runtime, "--level", "L1"], env);
   assert.equal(init.code, 0, init.stderr || init.stdout);
   await mkdir(join(project, "tests"), { recursive: true });
   if (shape.node) {
@@ -281,3 +281,114 @@ test("python_internal 은 종전대로 tests/ 폴더만으로도 PyPI 축을 실
     await cleanup(project, python.empty);
   }
 });
+
+test("pytest 미수집·생략·수집 오류와 혼합 축 미구성을 구분한다", needsInterpreter, async () => {
+  const python = await pythonEnvironment();
+  const project = await makeProject({ node: true, python: true, pythonMarker: true }, python.env);
+  const file = join(project, "tests/test_app.py");
+  try {
+    for (const [source, expected, exit] of [
+      ["", "unverified", 30],
+      ["import pytest\ndef test_example(): pytest.skip('synthetic')\n", "skipped", 0],
+      ["def test_bad(:\n", "unverified", 30]
+    ]) {
+      await writeFile(file, source);
+      const run = await runGg(project, ["verify","--run-tests"], python.env);
+      assert.equal(run.code, exit, run.stderr || run.stdout);
+      const result = verdict(run.stdout);
+      assert.equal(axis(result, "npm").status, "passed");
+      assert.equal(axis(result, "pypi").status, expected);
+      assert.equal(result.test.status, expected);
+    }
+    await writeFile(file, PYTEST_SOURCE(true));
+    await writeFile(join(project, "package.json"), "{}");
+    const mixed = verdict((await runGg(project, ["verify","--run-tests"], python.env)).stdout);
+    assert.equal(axis(mixed, "npm").status, "not_configured");
+    assert.equal(axis(mixed, "pypi").status, "passed");
+    assert.equal(mixed.test.status, "incomplete");
+    await mkdir(join(project, ".venv"));
+    const skipped = verdict((await runGg(project, ["verify"], python.env)).stdout);
+    assert.equal(axis(skipped, "pypi").status, "confirmation_required");
+    const broken = await runGg(project, ["verify","--run-tests"], python.env);
+    assert.equal(broken.code, 30);
+    const py = axis(verdict(broken.stdout), "pypi");
+    assert.equal(py.status, "environment_error");
+    assert.equal(py.environment, "project_venv");
+    assert.equal(await runCount(project, "runs-pypi.log"), 1);
+  } finally {
+    await cleanup(project, python.empty);
+  }
+});
+
+for (const runtime of ["python_internal", "gg_standard"]) {
+  test(runtime + " 시험 원문은 검증 JSON·영수증에 남지 않으며 상태·건수·차단은 보존된다", needsInterpreter, async () => {
+    const python = await pythonEnvironment();
+    const mixed = runtime === "gg_standard";
+    const project = await makeProject({ node: mixed, python: true, pythonMarker: true }, python.env, runtime);
+    try {
+      const marker = "SYNTHETIC_PRIVATE_LOG_ZQX";
+      // -s sends raw output to the runner (including stderr outside pytest's summary).
+      await writeFile(join(project, "pytest.ini"), "[pytest]\naddopts = -s\n");
+      for (const success of [false, true]) {
+        await writeFile(join(project, "tests/test_app.py"), [
+          "import sys",
+          "def test_example():",
+          "    print('" + marker + "_OUT')",
+          "    print('x' * 2500 + '" + marker + "_ERR', file=sys.stderr, flush=True)",
+          "    assert " + (success ? "True" : "False")
+        ].join("\n"));
+        const run = await runGg(project, ["verify", "--run-tests"], python.env);
+        assert.equal(run.code, success ? 0 : 30);
+        const output = verdict(run.stdout);
+        const saved = await readFile(output.receipt, "utf8");
+        assert.deepEqual([run.stdout, run.stderr, saved].map(raw => raw.includes(marker)), [false, false, false]);
+        assert.equal(output.status, success ? "ready_for_portal_scan" : "blocked");
+        const receipt = JSON.parse(saved);
+        assert.equal(receipt.status, success ? "ready_for_portal_scan" : "test_failed");
+        assert.deepEqual(receipt.test, output.test);
+        assert.deepEqual(receipt.summary, output.summary);
+        assert.equal(Object.hasOwn(output.test, "stderr"), false);
+        const result = mixed ? axis(output, "pypi") : output.test;
+        assert.equal(result.status, success ? "passed" : "failed");
+        assert.equal(result.code, success ? 0 : 1);
+        assert.equal(result.counts[success ? "passed" : "failed"], 1);
+        if (mixed) assert.equal(axis(output, "npm").status, "passed");
+      }
+    } finally {
+      await cleanup(project, python.empty);
+    }
+  });
+}
+
+for (const runtime of ["python_internal", "gg_standard"]) {
+  test(runtime + " 미인식 비정상 종료도 검증 차단 30과 영수증을 유지한다", needsInterpreter, async () => {
+    const python = await pythonEnvironment();
+    const mixed = runtime === "gg_standard";
+    const project = await makeProject({ node: mixed, python: true, pythonMarker: true }, python.env, runtime);
+    try {
+      await writeFile(join(project, "tests/test_app.py"), [
+        "import os",
+        "def test_synthetic_exit():",
+        "    os.write(2, b'SYNTHETIC_UNCLASSIFIED')",
+        "    os._exit(17)"
+      ].join("\n"));
+      const run = await runGg(project, ["verify", "--run-tests"], python.env);
+      assert.equal(run.code, 30);
+      const out = verdict(run.stdout);
+      const receipt = JSON.parse(await readFile(out.receipt, "utf8"));
+      assert.equal(out.status, "blocked");
+      assert.equal(receipt.status, "test_failed");
+      assert.equal(out.test.status, "unverified");
+      const py = mixed ? axis(out, "pypi") : out.test;
+      assert.equal(py.code, 17);
+      assert.equal(py.status, "unverified");
+      assert.match(py.reason, /원인 미확인/);
+      assert.match(out.summary.tests.join(" "), /미확인/);
+      assert.deepEqual(receipt.test, out.test);
+      assert.doesNotMatch(run.stdout + run.stderr + JSON.stringify(receipt), /SYNTHETIC_UNCLASSIFIED|실행환경 오류/);
+      if (mixed) assert.equal(axis(out, "npm").status, "passed");
+    } finally {
+      await cleanup(project, python.empty);
+    }
+  });
+}

@@ -16,3 +16,5 @@ gate; it does not claim to intercept every desktop-app file operation.
 
 Remote MCP or portal connectors are separate, explicit opt-in connections. The
 Harness never reads or reuses the user's ChatGPT/Codex credentials.
+
+For PC installations, portable apps and extensions, select --target pc on the service project. Use only standard libraries, host APIs and code you write locally. Do not add third-party packages, CDN assets or copied libraries. Check with gg verify before sharing.

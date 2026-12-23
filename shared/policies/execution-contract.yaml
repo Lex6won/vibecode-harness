@@ -1,6 +1,12 @@
 execution_contract:
   rule: "AI tool instructions alone do not enforce a workflow. The same verification command runs locally, in Git hooks, and in CI."
 
+  pc_delivery:
+    target: "pc"
+    package_gate: "Block check/add/baseline before resolution or installation (20), including human overrides."
+    source_gate: "Inspect project sources and generated build/dist at build and verify. Block external code and opaque embedded modules at both stages (10). Build reports standalone deployable artifacts as unverified; verify blocks them (10)."
+    limits: "Static source controls only. No OS execution control or proof of binary provenance."
+
   commands:
     gg_init:
       creates: [harness.lock, AGENTS.md, CLAUDE.md, tool_configs, git_hooks, project_template]
@@ -72,7 +78,7 @@ execution_contract:
   execution_safety:
     project_command_rule: "gg verify executes only commands declared in an approved template or harness.lock. It never evaluates arbitrary shell text."
     install_rule: "Packages are installed only by `gg package add`: the lock is resolved in a temporary folder, scanned in full by the checker, and installed exactly as scanned (npm ci --ignore-scripts / pip --require-hashes --no-deps). Lifecycle scripts are disabled by default; `--allow-scripts <name>` is a human-only exception recorded in the receipt."
-    local_first_run: "Before the first network, generated-script, or test action, show the impact and command and receive approval."
+    local_first_run: "Before the first network, generated-script, or test action, show the impact and command and receive approval. Repeated approved synthetic tests within the same trusted scope need no repeated approval; material scope changes require confirmation."
     ci_rule: "CI runs in an isolated environment without secrets. A release stops when checker evidence is incomplete, stale, or lacks the upstream machine verdict."
 
   adapter_integrity:

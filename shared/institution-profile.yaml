@@ -69,7 +69,7 @@ security:
   checker_env: {}
 
 design_defaults:
-  visual_prototype: "HTML prototype first; Figma is optional"
+  visual_prototype: "Use an HTML prototype when a new or materially changed workflow needs clarification; simple changes may proceed directly. Figma is optional."
   ask_about_database_in_business_language: true
   ask_about_admin_in_business_language: true
   do_not_collect_person_or_department_for_anonymous_usage: true

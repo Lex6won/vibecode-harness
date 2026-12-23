@@ -3,20 +3,266 @@
   "title": "VibeCode Harness Visual Review Receipt",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "reviewed_at", "review_kind", "artifact", "outcome"],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "reviewed_at": {"type": "string", "format": "date-time"},
-    "review_kind": {"type": "string", "enum": ["html_prototype", "screen_design", "cli_io_example"]},
+    "project_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "brief_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "decision_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "schema_version": {
+      "enum": [
+        1,
+        "1.0",
+        "1.1"
+      ]
+    },
+    "reviewed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "review_kind": {
+      "type": "string",
+      "enum": [
+        "html_prototype",
+        "screen_design",
+        "cli_io_example"
+      ]
+    },
     "artifact": {
-      "type": "object", "additionalProperties": false,
-      "required": ["relative_path", "sha256"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relative_path",
+        "sha256"
+      ],
       "properties": {
-        "relative_path": {"type": "string", "pattern": "^(?!.*\\.\\.)(?![A-Za-z]:)(?!/)(?!\\\\).+"},
-        "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+        "relative_path": {
+          "type": "string",
+          "pattern": "^(?!.*\\.\\.)(?![A-Za-z]:)(?!/)(?!\\\\).+"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
       }
     },
-    "outcome": {"type": "string", "enum": ["approved", "changes_requested", "not_applicable"]},
-    "decision_summary": {"type": "string", "maxLength": 500}
-  }
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "approved",
+        "changes_requested",
+        "not_applicable",
+        "confirmed"
+      ]
+    },
+    "decision_summary": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "prototype": {
+      "type": "string"
+    },
+    "decision": {
+      "type": "object"
+    },
+    "reviewed_screens": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "decisions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "visual_interface",
+        "type",
+        "database",
+        "admin",
+        "external_api"
+      ],
+      "properties": {
+        "visual_interface": {
+          "enum": [
+            "html_prototype",
+            "no_visual_interface"
+          ]
+        },
+        "type": {
+          "enum": [
+            "compare",
+            "convert",
+            "summary",
+            "review",
+            "general"
+          ]
+        },
+        "database": {
+          "enum": [
+            "yes",
+            "no",
+            "undecided"
+          ]
+        },
+        "admin": {
+          "enum": [
+            "yes",
+            "no",
+            "undecided"
+          ]
+        },
+        "external_api": {
+          "enum": [
+            "yes",
+            "no",
+            "undecided"
+          ]
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "schema_version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "reviewed_at",
+        "review_kind",
+        "prototype",
+        "decision"
+      ],
+      "not": {
+        "required": [
+          "outcome"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "outcome": {
+          "enum": [
+            "approved",
+            "changes_requested",
+            "not_applicable"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "reviewed_at",
+        "review_kind",
+        "artifact",
+        "outcome"
+      ]
+    },
+    {
+      "properties": {
+        "schema_version": {
+          "const": "1.1"
+        },
+        "outcome": {
+          "enum": [
+            "confirmed",
+            "changes_requested"
+          ]
+        },
+        "review_kind": {
+          "enum": [
+            "html_prototype",
+            "cli_io_example"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "reviewed_at",
+        "review_kind",
+        "artifact",
+        "outcome",
+        "brief_sha256",
+        "decision_sha256",
+        "reviewed_screens",
+        "decisions",
+        "open_questions"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "changes_requested"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "decision_summary"
+            ],
+            "properties": {
+              "decision_summary": {
+                "minLength": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "open_questions": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_kind": {
+                "const": "html_prototype"
+              },
+              "outcome": {
+                "const": "confirmed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reviewed_screens": {
+                "const": [
+                  "screen-prototype.html"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reviewed_screens": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
 }
